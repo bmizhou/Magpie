@@ -38,16 +38,19 @@ static void SetDefaultWindowOptions(
 	}
 }
 
-bool OverlayDrawer::Initialize(DeviceResources& deviceResources, OverlayOptions& overlayOptions) noexcept {
+bool OverlayDrawer::Initialize(ScalingWindow& scalingWindow, DeviceResources& deviceResources, OverlayOptions& overlayOptions) noexcept {
+	_scalingWindow = &scalingWindow;
 	_overlayOptions = &overlayOptions;
 	SetDefaultWindowOptions(overlayOptions.windows);
 
-	if (!_imguiImpl.Initialize(deviceResources)) {
+	if (!_imguiImpl.Initialize(scalingWindow, deviceResources)) {
 		Logger::Get().Error("初始化 ImGuiImpl 失败");
 		return false;
 	}
 
-	_dpiScale = GetDpiForWindow(ScalingWindow::Get().Handle()) / float(USER_DEFAULT_SCREEN_DPI);
+	auto ctxScope = _imguiImpl.UseContext();
+
+	_dpiScale = GetDpiForWindow(_scalingWindow->Handle()) / float(USER_DEFAULT_SCREEN_DPI);
 
 	ImGui::StyleColorsDark();
 	ImGuiStyle& style = ImGui::GetStyle();
@@ -86,6 +89,8 @@ void OverlayDrawer::Draw(
 	if (!AnyVisibleWindow()) {
 		return;
 	}
+
+	auto ctxScope = _imguiImpl.UseContext();
 
 	_lastFPS = fps;
 
@@ -141,7 +146,7 @@ void OverlayDrawer::Draw(
 	_imguiImpl.Draw(drawOffset);
 
 	if (_isProfilerVisible != oldProfilerVisible) {
-		Renderer& renderer = ScalingWindow::Get().Renderer();
+		Renderer& renderer = _scalingWindow->Renderer();
 		if (_isProfilerVisible) {
 			renderer.StartProfile();
 		} else {
@@ -205,7 +210,7 @@ bool OverlayDrawer::NeedRedraw(uint32_t fps) const noexcept {
 
 void OverlayDrawer::UpdateAfterActiveEffectsChanged() noexcept {
 	const SmallVectorImpl<const EffectDesc*>& effectDescs =
-		ScalingWindow::Get().Renderer().ActiveEffectDescs();
+		_scalingWindow->Renderer().ActiveEffectDescs();
 	_timelineColors = OverlayHelper::GenerateTimelineColors(effectDescs);
 
 	uint32_t passCount = 0;
@@ -283,7 +288,7 @@ bool OverlayDrawer::_BuildFonts() noexcept {
 		return true;
 	};
 
-	if (ScalingWindow::Get().Options().IsFontCacheDisabled()) {
+	if (_scalingWindow->Options().IsFontCacheDisabled()) {
 		if (!buildFontAtlas()) {
 			return false;
 		}
@@ -558,7 +563,7 @@ int OverlayDrawer::_DrawEffectTimings(
 	showPasses &= drawInfo.passTimings.size() > 1;
 
 	std::string effectName;
-	if (ScalingWindow::Get().Options().IsDeveloperMode() && drawInfo.desc->flags & EffectFlags::FP16) {
+	if (_scalingWindow->Options().IsDeveloperMode() && drawInfo.desc->flags & EffectFlags::FP16) {
 		// 开发者选项开启时显示效果是否使用 FP16
 		effectName = StrHelper::Concat(GetEffectDisplayName(*drawInfo.desc), " (FP16)");
 	} else {
@@ -671,7 +676,7 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 		ImGuiWindowFlags_NoScrollWithMouse))
 	{
 		// 通过工具栏拖拽缩放窗口时不要更新 _isCursorOnCaptionArea
-		if (!ScalingWindow::Get().IsResizingOrMoving()) {
+		if (!_scalingWindow->IsResizingOrMoving()) {
 			// 鼠标被 ImGui 捕获时禁止拖拽缩放窗口
 			_isCursorOnCaptionArea = !ImGui::IsAnyMouseDown();
 			if (_isCursorOnCaptionArea) {
@@ -735,7 +740,7 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 		};
 
 		// 光标不在缩放窗口上时阻止交互
-		ImGui::BeginDisabled(!ScalingWindow::Get().CursorManager().CursorHandle());
+		ImGui::BeginDisabled(!_scalingWindow->CursorManager().CursorHandle());
 
 		const std::string& pinStr = _GetResourceString(L"Overlay_Toolbar_Pin");
 		drawToggleButton(_isToolbarPinned, OverlayHelper::SegoeIcons::Pinned, pinStr.c_str());
@@ -752,12 +757,12 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 		const std::string& screenshotDescStr = _GetResourceString(L"Overlay_Toolbar_TakeScreenshot_Description");
 
 		// 提示文字追加快捷键
-		const OverlayOptions& overlayOptions = ScalingWindow::Get().Options().overlayOptions;
+		const OverlayOptions& overlayOptions = _scalingWindow->Options().overlayOptions;
 		std::string screenshotButtonStr =
 			StrHelper::Concat(screenshotStr, " (", overlayOptions.takeScreenshotShortcut, ")");
 		
 		if (drawButton(OverlayHelper::SegoeIcons::Camera, screenshotButtonStr.c_str(), screenshotDescStr.c_str())) {
-			ScalingWindow::Get().TakeScreenshot();
+			_scalingWindow->TakeScreenshot();
 		}
 		// 截图按钮右键菜单
 		if (ImGui::BeginPopupContextItem()) {
@@ -769,10 +774,10 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 			ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, 6.0f * _dpiScale);
 
 			const SmallVectorImpl<const EffectDesc*>& effectDescs =
-				ScalingWindow::Get().Renderer().ActiveEffectDescs();
+				_scalingWindow->Renderer().ActiveEffectDescs();
 			const uint32_t effectCount = (uint32_t)effectDescs.size();
 
-			const bool isDeveloperMode = ScalingWindow::Get().Options().IsDeveloperMode();
+			const bool isDeveloperMode = _scalingWindow->Options().IsDeveloperMode();
 			for (uint32_t i = 0; i < effectCount; ++i) {
 				const EffectDesc& effectDesc = *effectDescs[i];
 				std::string_view effectName = GetEffectDisplayName(effectDesc);
@@ -789,7 +794,7 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 							if (outputCount == 1) {
 								ImGui::PushID(itemId++);
 								if (ImGui::MenuItem(passDesc.desc.c_str())) {
-									ScalingWindow::Get().Renderer().TakeScreenshot(i, j);
+									_scalingWindow->Renderer().TakeScreenshot(i, j);
 								}
 								ImGui::PopID();
 							} else {
@@ -798,7 +803,7 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 									for (uint32_t k = 0; k < outputCount; ++k) {
 										ImGui::PushID(itemId++);
 										if (ImGui::MenuItem(effectDesc.textures[passDesc.outputs[k]].name.c_str())) {
-											ScalingWindow::Get().Renderer().TakeScreenshot(i, j, k);
+											_scalingWindow->Renderer().TakeScreenshot(i, j, k);
 										}
 										ImGui::PopID();
 									}
@@ -815,7 +820,7 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 				} else {
 					ImGui::PushID(itemId++);
 					if (ImGui::MenuItem(effectName.data())) {
-						ScalingWindow::Get().Renderer().TakeScreenshot(i);
+						_scalingWindow->Renderer().TakeScreenshot(i);
 					}
 					ImGui::PopID();
 				}
@@ -838,7 +843,7 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 		ImGui::SetCursorPosY((CORNER_ROUNDING + 3) * _dpiScale);
 
 		// 源窗口支持最小化时才显示最小化按钮
-		const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+		const HWND hwndSrc = _scalingWindow->SrcTracker().Handle();
 		const bool canSrcMinimized = GetWindowStyle(hwndSrc) & WS_MINIMIZEBOX;
 		ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x -
 			((canSrcMinimized ? 3 : 2) * 28 - 4) * _dpiScale);
@@ -856,7 +861,7 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 			ImGui::SameLine();
 		}
 
-		const bool isWindowedMode = ScalingWindow::Get().Options().IsWindowedMode();
+		const bool isWindowedMode = _scalingWindow->Options().IsWindowedMode();
 
 		{
 			const ImWchar icon = isWindowedMode ?
@@ -870,8 +875,11 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 			std::string switchScalingButtonStr = StrHelper::Concat(switchScalingStr, " (", scaleShortcut, ")");
 
 			if (drawButton(icon, switchScalingButtonStr.c_str())) {
-				ScalingWindow::Dispatcher().TryEnqueue([]() {
-					ScalingWindow::Get().ToggleScaling(!ScalingWindow::Get().Options().IsWindowedMode());
+				_scalingWindow->Dispatcher().TryEnqueue([scalingWindow(_scalingWindow), token(_scalingWindow->Token()), runId(_scalingWindow->RunId())]() {
+					if (token->alive.load(std::memory_order_acquire) &&
+						token->runId.load(std::memory_order_relaxed) == runId) {
+						scalingWindow->ToggleScaling(!scalingWindow->Options().IsWindowedMode());
+					}
 				});
 			}
 		}
@@ -891,15 +899,19 @@ bool OverlayDrawer::_DrawToolbar(uint32_t fps, int& itemId) noexcept {
 			StrHelper::Concat(closeStr, " (", closeShortcut, ")");
 
 		if (drawButton(OverlayHelper::SegoeIcons::Cancel, closeButtonStr.c_str(), closeDescStr.c_str())) {
-			ScalingWindow::Dispatcher().TryEnqueue([]() {
-				ScalingWindow::Get().Stop();
+			_scalingWindow->Dispatcher().TryEnqueue([scalingWindow(_scalingWindow), token(_scalingWindow->Token()), runId(_scalingWindow->RunId())]() {
+				if (token->alive.load(std::memory_order_acquire) &&
+					token->runId.load(std::memory_order_relaxed) == runId) {
+					scalingWindow->Stop();
+				}
 			});
 		}
 		if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-			ScalingWindow::Dispatcher().TryEnqueue([this, runId(ScalingWindow::RunId())]() {
-				if (runId == ScalingWindow::RunId()) {
+			_scalingWindow->Dispatcher().TryEnqueue([this, scalingWindow(_scalingWindow), token(_scalingWindow->Token()), runId(_scalingWindow->RunId())]() {
+				if (token->alive.load(std::memory_order_acquire) &&
+					token->runId.load(std::memory_order_relaxed) == runId) {
 					ToolbarState(ToolbarState::Off);
-					ScalingWindow::Get().Renderer().Render(true);
+					scalingWindow->Renderer().Render(true);
 				}
 			});
 		}
@@ -929,8 +941,8 @@ static std::string RectToStr(const RECT& rect) noexcept {
 
 // 返回 true 表示应再渲染一次
 bool OverlayDrawer::_DrawProfiler(const SmallVector<float>& effectTimings, uint32_t fps, int& itemId) noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
-	const Renderer& renderer = ScalingWindow::Get().Renderer();
+	const ScalingOptions& options = _scalingWindow->Options();
+	const Renderer& renderer = _scalingWindow->Renderer();
 
 	const uint32_t passCount = (uint32_t)_effectTimingsStatistics.size();
 
@@ -1067,18 +1079,18 @@ bool OverlayDrawer::_DrawProfiler(const SmallVector<float>& effectTimings, uint3
 		ImGui::TextUnformatted(StrHelper::Concat("目标矩形: ",
 			RectToStr(renderer.DestRect())).c_str());
 		ImGui::TextUnformatted(StrHelper::Concat("渲染矩形: ",
-			RectToStr(ScalingWindow::Get().RendererRect())).c_str());
+			RectToStr(_scalingWindow->RendererRect())).c_str());
 		RECT scalingWndRect;
-		GetWindowRect(ScalingWindow::Get().Handle(), &scalingWndRect);
+		GetWindowRect(_scalingWindow->Handle(), &scalingWndRect);
 		ImGui::TextUnformatted(StrHelper::Concat("缩放窗口矩形: ",
 			RectToStr(scalingWndRect)).c_str());
 
-		bool isTopMost = GetWindowExStyle(ScalingWindow::Get().Handle()) & WS_EX_TOPMOST;
+		bool isTopMost = GetWindowExStyle(_scalingWindow->Handle()) & WS_EX_TOPMOST;
 		ImGui::TextUnformatted(
 			StrHelper::Concat("缩放窗口置顶: ", isTopMost ? "是" : "否").c_str());
 
 		ImGui::TextUnformatted(StrHelper::Concat("已捕获光标: ",
-			ScalingWindow::Get().CursorManager().IsCursorCaptured() ? "是" : "否").c_str());
+			_scalingWindow->CursorManager().IsCursorCaptured() ? "是" : "否").c_str());
 
 		RECT cursorClip;
 		GetClipCursor(&cursorClip);
@@ -1298,18 +1310,23 @@ bool OverlayDrawer::_DrawProfiler(const SmallVector<float>& effectTimings, uint3
 
 const std::string& OverlayDrawer::_GetResourceString(const std::wstring_view& key) noexcept {
 	// 由于返回引用应确保值的地址稳定
+	static wil::srwlock cacheLock;
 	static phmap::node_hash_map<std::wstring_view, std::string> cache;
 
-	if (auto it = cache.find(key); it != cache.end()) {
-		return it->second;
+	{
+		auto lock = cacheLock.lock_shared();
+		if (auto it = cache.find(key); it != cache.end()) {
+			return it->second;
+		}
 	}
 
-	LocalizationService& ls = LocalizationService::Get();
-	return cache[key] = StrHelper::UTF16ToUTF8(ls.GetLocalizedString(key));
+	std::string value = StrHelper::UTF16ToUTF8(LocalizationService::Get().GetLocalizedString(key));
+	auto lock = cacheLock.lock_exclusive();
+	return cache.emplace(key, std::move(value)).first->second;
 }
 
 float OverlayDrawer::_CalcToolbarAlpha() const noexcept {
-	if (ScalingWindow::Get().IsResizingOrMoving()) {
+	if (_scalingWindow->IsResizingOrMoving()) {
 		// 调整缩放窗口大小时不能按需渲染，所以不要改变工具栏透明度
 		return _lastToolbarAlpha;
 	}
@@ -1328,8 +1345,8 @@ float OverlayDrawer::_CalcToolbarAlpha() const noexcept {
 	windowRect->y = 0.0f;
 
 	// ImGui::GetIO().MousePos 在调整缩放窗口大小或鼠标被前台窗口捕获时不是真实位置，这里应重新计算
-	const POINT cursorPos = ScalingWindow::Get().CursorManager().CursorPos();
-	const RECT& destRect = ScalingWindow::Get().Renderer().DestRect();
+	const POINT cursorPos = _scalingWindow->CursorManager().CursorPos();
+	const RECT& destRect = _scalingWindow->Renderer().DestRect();
 	const float cursorX = float(cursorPos.x - destRect.left);
 	const float cursorY = float(cursorPos.y - destRect.top);
 

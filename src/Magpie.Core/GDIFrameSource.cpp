@@ -8,7 +8,7 @@
 namespace Magpie {
 
 bool GDIFrameSource::_Initialize() noexcept {
-	const SrcTracker& srcTracker = ScalingWindow::Get().SrcTracker();
+	const SrcTracker& srcTracker = _scalingWindow->SrcTracker();
 
 	double a, bx, by;
 	if (!_GetMapToOriginDPI(srcTracker.Handle(), a, bx, by)) {
@@ -70,7 +70,7 @@ FrameSourceState GDIFrameSource::_Update() noexcept {
 		_dxgiSurface->ReleaseDC(nullptr);
 	});
 
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+	const HWND hwndSrc = _scalingWindow->SrcTracker().Handle();
 	wil::unique_hdc_window hdcSrc(wil::window_dc(GetDCEx(hwndSrc, NULL, DCX_WINDOW), hwndSrc));
 	if (!hdcSrc) {
 		Logger::Get().Win32Error("GetDC 失败");

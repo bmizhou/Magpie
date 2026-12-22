@@ -22,9 +22,13 @@ static bool IsTopmostWindow(HWND hWnd) noexcept {
 	return GetWindowExStyle(hWnd) & WS_EX_TOPMOST;
 }
 
-ScalingWindow::ScalingWindow() noexcept {}
+ScalingWindow::ScalingWindow(const winrt::DispatcherQueue& dispatcher) noexcept
+	: _runToken(std::make_shared<RunToken>()), _dispatcher(dispatcher) {
+}
 
 ScalingWindow::~ScalingWindow() noexcept {
+	_runToken->alive.store(false, std::memory_order_release);
+	++_runToken->runId;
 	Destroy();
 }
 
@@ -77,10 +81,7 @@ ScalingError ScalingWindow::_StartImpl(HWND hwndSrc) noexcept {
 		}
 	}
 
-	if (FindWindow(CommonSharedConstants::SCALING_WINDOW_CLASS_NAME, nullptr)) {
-		Logger::Get().Error("已存在缩放窗口");
-		return ScalingError::ScalingFailedGeneral;
-	}
+	// 多窗口支持：由 ScalingService 确保同一源窗口不会重复缩放
 
 	bool isSrcInvisibleOrMinimized = false;
 	if (ScalingError error = _srcTracker.Set(hwndSrc, _options, isSrcInvisibleOrMinimized);
@@ -250,7 +251,7 @@ ScalingError ScalingWindow::_StartImpl(HWND hwndSrc) noexcept {
 				Handle(),
 				NULL,
 				wil::GetModuleInstanceHandle(),
-				nullptr
+				this
 			);
 		}
 	} else {
@@ -303,14 +304,14 @@ ScalingError ScalingWindow::_StartImpl(HWND hwndSrc) noexcept {
 		}
 	}
 
-	_renderer = std::make_unique<class Renderer>();
+	_renderer = std::make_unique<class Renderer>(*this);
 	ScalingError error = _renderer->Initialize(_hwndRenderer, _options.overlayOptions);
 	if (error != ScalingError::NoError) {
 		Logger::Get().Error("初始化 Renderer 失败");
 		return error;
 	}
 
-	_cursorManager = std::make_unique<class CursorManager>();
+	_cursorManager = std::make_unique<class CursorManager>(*this);
 
 	if (_options.IsTouchSupportEnabled()) {
 		// 应在 Renderer 初始化后调用。推迟到缩放窗口显示后再显示
@@ -856,7 +857,7 @@ LRESULT ScalingWindow::_MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) n
 		Logger::Get().Info("缩放结束");
 
 		// 更新 _runId 表明当前缩放结束
-		++_runId;
+		++_runToken->runId;
 
 		_keepScreenOnGuard.reset();
 
@@ -896,14 +897,18 @@ LRESULT ScalingWindow::_MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) n
 }
 
 LRESULT ScalingWindow::_RendererWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-	if (msg == WM_WINDOWPOSCHANGING) {
-		WINDOWPOS& windowPos = *(WINDOWPOS*)lParam;
-		if (!(windowPos.flags & SWP_NOSIZE)) {
-			// 为了平滑调整窗口尺寸，渲染所在窗口需要在 WM_WINDOWPOSCHANGING 中
-			// 更新渲染尺寸。
-			Get()._ResizeRenderer();
-		} else if (!(windowPos.flags & SWP_NOMOVE)) {
-			Get()._MoveRenderer();
+	if (msg == WM_NCCREATE) {
+		SetWindowLongPtr(hWnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCT*)lParam)->lpCreateParams);
+	} else if (msg == WM_WINDOWPOSCHANGING) {
+		if (ScalingWindow* that = (ScalingWindow*)GetWindowLongPtr(hWnd, GWLP_USERDATA)) {
+			WINDOWPOS& windowPos = *(WINDOWPOS*)lParam;
+			if (!(windowPos.flags & SWP_NOSIZE)) {
+				// 为了平滑调整窗口尺寸，渲染所在窗口需要在 WM_WINDOWPOSCHANGING 中
+				// 更新渲染尺寸。
+				that->_ResizeRenderer();
+			} else if (!(windowPos.flags & SWP_NOMOVE)) {
+				that->_MoveRenderer();
+			}
 		}
 
 		return 0;
@@ -1239,20 +1244,19 @@ void ScalingWindow::_Show() noexcept {
 	// 模拟独占全屏
 	if (_options.IsSimulateExclusiveFullscreen()) {
 		// 延迟 1s 以避免干扰游戏的初始化，见 #495
-		([]()->winrt::fire_and_forget {
-			const uint32_t runId = RunId();
-
+		([](ScalingWindow* self, std::shared_ptr<RunToken> token, uint32_t runId, winrt::DispatcherQueue dispatcher)->winrt::fire_and_forget {
 			co_await 1s;
-			co_await Dispatcher();
+			co_await dispatcher;
 
-			if (RunId() != runId) {
+			if (!token->alive.load(std::memory_order_acquire) ||
+				token->runId.load(std::memory_order_relaxed) != runId) {
 				co_return;
 			}
 
-			if (!Get()._exclModeMutex) {
-				Get()._exclModeMutex = ExclModeHelper::EnterExclMode();
+			if (!self->_exclModeMutex) {
+				self->_exclModeMutex = ExclModeHelper::EnterExclMode();
 			}
-		})();
+		})(this, _runToken, RunId(), _dispatcher);
 	};
 }
 
@@ -1575,7 +1579,11 @@ LRESULT ScalingWindow::_BorderHelperWndProc(HWND hWnd, UINT msg, WPARAM wParam, 
 		{
 			if (wParam >= HTSIZEFIRST || wParam <= HTSIZELAST) {
 				// 将这些消息传给主窗口才能调整窗口大小
-				return Get()._MessageHandler(msg, wParam, lParam);
+				if (HWND hwndOwner = GetWindow(hWnd, GW_OWNER)) {
+					if (ScalingWindow* that = (ScalingWindow*)GetWindowLongPtr(hwndOwner, GWLP_USERDATA)) {
+						return that->_MessageHandler(msg, wParam, lParam);
+					}
+				}
 			}
 			return 0;
 		}
@@ -1715,9 +1723,13 @@ void ScalingWindow::_RepostionBorderHelperWindows() noexcept {
 }
 
 static LRESULT CALLBACK BkgWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-	if (msg == WM_WINDOWPOSCHANGING) {
+	if (msg == WM_NCCREATE) {
+		SetWindowLongPtr(hWnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCT*)lParam)->lpCreateParams);
+	} else if (msg == WM_WINDOWPOSCHANGING) {
 		// 确保始终在缩放窗口后
-		((WINDOWPOS*)lParam)->hwndInsertAfter = ScalingWindow::Get().Handle();
+		if (ScalingWindow* that = (ScalingWindow*)GetWindowLongPtr(hWnd, GWLP_USERDATA)) {
+			((WINDOWPOS*)lParam)->hwndInsertAfter = that->Handle();
+		}
 	}
 
 	return DefWindowProc(hWnd, msg, wParam, lParam);
@@ -1799,7 +1811,7 @@ void ScalingWindow::_UpdateTouchHoleWindows(bool onInit) noexcept {
 				NULL,
 				NULL,
 				wil::GetModuleInstanceHandle(),
-				0
+				this
 			));
 
 			// 推迟到缩放窗口显示后再显示
@@ -1901,7 +1913,8 @@ winrt::fire_and_forget ScalingWindow::_UpdateFocusStateAsync() const noexcept {
 					SetWindowPos(Handle(), HWND_TOP, 0, 0, 0, 0, SWP_NO_ACTIVATE_MOVE_SIZE | SWP_NOOWNERZORDER);
 				}
 			} else {
-				const uint32_t runId = ScalingWindow::RunId();
+				const std::shared_ptr<RunToken> token = _runToken;
+				const uint32_t runId = RunId();
 				bool isInBackground = false;
 
 				HWND hwndFore = GetForegroundWindow();
@@ -1933,7 +1946,9 @@ winrt::fire_and_forget ScalingWindow::_UpdateFocusStateAsync() const noexcept {
 					co_await _dispatcher;
 
 					// 等待时源窗口重新回到前台了应放弃后续操作
-					if (runId != ScalingWindow::RunId() || _srcTracker.IsFocused()) {
+					if (!token->alive.load(std::memory_order_acquire) ||
+						token->runId.load(std::memory_order_relaxed) != runId ||
+						_srcTracker.IsFocused()) {
 						co_return;
 					}
 				}
@@ -2143,13 +2158,14 @@ void ScalingWindow::_DelayedStop(bool onSrcHung, bool onSrcRepositioning) const 
 	}
 
 	// 延迟销毁可以避免中间状态
-	_dispatcher.TryEnqueue([runId(RunId()), onSrcRepositioning]() {
-		if (runId == RunId()) {
+	_dispatcher.TryEnqueue([this, token(_runToken), runId(RunId()), onSrcRepositioning]() {
+		if (token->alive.load(std::memory_order_acquire) &&
+			token->runId.load(std::memory_order_relaxed) == runId) {
 			if (onSrcRepositioning) {
-				ScalingWindow::Get()._isSrcRepositioning = true;
-				ScalingWindow::Get().Destroy();
+				_isSrcRepositioning = true;
+				Destroy();
 			} else {
-				ScalingWindow::Get().Stop();
+				Stop();
 			}
 		}
 	});

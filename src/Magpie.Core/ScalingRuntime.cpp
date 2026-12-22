@@ -47,50 +47,57 @@ ScalingRuntime::~ScalingRuntime() {
 }
 
 bool ScalingRuntime::Start(HWND hwndSrc, ScalingOptions&& options, bool force) {
+	_hwndSrc.store(hwndSrc, std::memory_order_relaxed);
 	_Dispatcher().TryEnqueue([this, hwndSrc, options(std::move(options)), force]() mutable {
-		ScalingWindow& scalingWindow = ScalingWindow::Get();
+		ScalingWindow* scalingWindow = _scalingWindow;
+		if (!scalingWindow) {
+			return;
+		}
 		// 如果正在缩放且 force 为假则忽略
-		if (scalingWindow && !force) {
+		if (*scalingWindow && !force) {
 			return;
 		}
 
-		scalingWindow.Stop();
+		scalingWindow->Stop();
 
 		// 初始化时视为处于缩放状态
+		_hwndSrc.store(hwndSrc, std::memory_order_relaxed);
 		_State(ScalingState::Scaling);
-		scalingWindow.Start(hwndSrc, std::move(options));
+		scalingWindow->Start(hwndSrc, std::move(options));
 	});
 
 	return true;
 }
 
 void ScalingRuntime::ToggleScaling(bool isWindowedMode) {
-	_Dispatcher().TryEnqueue([isWindowedMode]() {
-		if (ScalingWindow& scalingWindow = ScalingWindow::Get()) {
-			scalingWindow.ToggleScaling(isWindowedMode);
-		};
+	_Dispatcher().TryEnqueue([this, isWindowedMode]() {
+		if (_scalingWindow && *_scalingWindow) {
+			_scalingWindow->ToggleScaling(isWindowedMode);
+		}
 	});
 }
 
 void ScalingRuntime::SwitchToolbarState() {
-	_Dispatcher().TryEnqueue([]() {
-		if (ScalingWindow& scalingWindow = ScalingWindow::Get()) {
-			scalingWindow.SwitchToolbarState();
-		};
+	_Dispatcher().TryEnqueue([this]() {
+		if (_scalingWindow && *_scalingWindow) {
+			_scalingWindow->SwitchToolbarState();
+		}
 	});
 }
 
 void ScalingRuntime::TakeScreenshot() {
-	_Dispatcher().TryEnqueue([]() {
-		if (ScalingWindow& scalingWindow = ScalingWindow::Get()) {
-			scalingWindow.TakeScreenshot();
-		};
+	_Dispatcher().TryEnqueue([this]() {
+		if (_scalingWindow && *_scalingWindow) {
+			_scalingWindow->TakeScreenshot();
+		}
 	});
 }
 
 void ScalingRuntime::Stop() {
-	_Dispatcher().TryEnqueue([]() {
-		ScalingWindow::Get().Stop();
+	_Dispatcher().TryEnqueue([this]() {
+		if (_scalingWindow) {
+			_scalingWindow->Stop();
+		}
 	});
 }
 
@@ -158,8 +165,12 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 		_dispatcherInitialized.notify_one();
 	}
 
-	ScalingWindow& scalingWindow = ScalingWindow::Get();
-	ScalingWindow::Dispatcher(_dispatcher);
+	ScalingWindow scalingWindow(_dispatcher);
+	_scalingWindow = &scalingWindow;
+	auto clearScalingWindow = wil::scope_exit([this]() {
+		_scalingWindow = nullptr;
+		_hwndSrc.store(NULL, std::memory_order_relaxed);
+	});
 
 	time_point<steady_clock> lastRenderTime;
 
@@ -207,11 +218,11 @@ void ScalingRuntime::_ScalingThreadProc() noexcept {
 				} else {
 					// 重新缩放。初始化时视为处于缩放状态
 					_State(ScalingState::Scaling);
-					ScalingWindow::Get().RestartAfterSrcRepositioned();
+					scalingWindow.RestartAfterSrcRepositioned();
 				}
 			} else {
 				// 取消缩放
-				ScalingWindow::Get().CleanAfterSrcRepositioned();
+				scalingWindow.CleanAfterSrcRepositioned();
 				_State(ScalingState::Idle);
 			}
 		} else {

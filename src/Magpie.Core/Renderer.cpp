@@ -38,8 +38,9 @@ enum class TakeScreenshotResult {
 
 // 大多数时候会在最后添加 Bicubic 来降采样或升采样，因此缓存在内存中
 static EffectDesc bicubicDesc;
+static wil::srwlock bicubicDescLock;
 
-Renderer::Renderer() noexcept {}
+Renderer::Renderer(ScalingWindow& scalingWindow) noexcept : _scalingWindow(scalingWindow) {}
 
 Renderer::~Renderer() noexcept {
 	if (_backendThread.joinable()) {
@@ -82,7 +83,7 @@ static void SetGpuPriority() noexcept {
 ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOptions) noexcept {
 	_backendThread = std::thread(&Renderer::_BackendThreadProc, this);
 
-	if (!_frontendResources.Initialize(true)) {
+	if (!_frontendResources.Initialize(_scalingWindow.Options(), true)) {
 		Logger::Get().Error("初始化前端资源失败");
 		return ScalingError::ScalingFailedGeneral;
 	}
@@ -97,7 +98,7 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 #else
 	_presenter = std::make_unique<AdaptivePresenter>();
 #endif
-	ScalingError result = _presenter->Initialize(hwndAttach, _frontendResources);
+	ScalingError result = _presenter->Initialize(_scalingWindow, hwndAttach, _frontendResources);
 	if (result != ScalingError::NoError) {
 #ifdef MP_USE_COMPSWAPCHAIN
 		Logger::Get().Error("初始化 CompSwapchainPresenter 失败");
@@ -132,17 +133,17 @@ ScalingError Renderer::Initialize(HWND hwndAttach, OverlayOptions& overlayOption
 		_destRect.left, _destRect.top, _destRect.right, _destRect.bottom,
 		_destRect.right - _destRect.left, _destRect.bottom - _destRect.top));
 
-	if (!_cursorDrawer.Initialize(_frontendResources)) {
+	if (!_cursorDrawer.Initialize(_scalingWindow, _frontendResources)) {
 		Logger::Get().ComError("初始化 CursorDrawer 失败", hr);
 		return ScalingError::ScalingFailedGeneral;
 	}
 
-	if (!_overlayDrawer.Initialize(_frontendResources, overlayOptions)) {
+	if (!_overlayDrawer.Initialize(_scalingWindow, _frontendResources, overlayOptions)) {
 		Logger::Get().Error("初始化 OverlayDrawer 失败");
 		return ScalingError::ScalingFailedGeneral;
 	}
 
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow.Options();
 	if (!options.Is3DGameMode()) {
 		_overlayDrawer.ToolbarState(options.IsWindowedMode() ?
 			options.windowedInitialToolbarState : options.fullscreenInitialToolbarState);
@@ -214,7 +215,7 @@ winrt::fire_and_forget Renderer::TakeScreenshot(
 
 	if (result == TakeScreenshotResult::Success) {
 		winrt::hstring successMsg = ls.GetLocalizedString(L"Message_ScreenshotSaved");
-		ScalingWindow::Get().ShowToast(
+		_scalingWindow.ShowToast(
 			fmt::format(fmt::runtime(std::wstring_view(successMsg)), screenshotFileName));
 	} else {
 		Logger::Get().Error("_TakeScreenshotImpl 失败");
@@ -224,7 +225,7 @@ winrt::fire_and_forget Renderer::TakeScreenshot(
 			L"Message_ScreenshotFailed_InvalidFilenameTemplate",
 			L"Message_ScreenshotFailed_InternalError"
 		};
-		ScalingWindow::Get().ShowToast(
+		_scalingWindow.ShowToast(
 			ls.GetLocalizedString(L"Message_ScreenshotFailed_Title"),
 			ls.GetLocalizedString(errorMsgs[(size_t)result - 1])
 		);
@@ -245,7 +246,7 @@ void Renderer::_FrontendRender(bool waitForGpu) noexcept {
 	// 所有渲染都使用三角形带拓扑
 	d3dDC->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
+	const RECT& rendererRect = _scalingWindow.RendererRect();
 	if (_destRect != rendererRect) {
 		// 存在黑边时应以黑色填充背景。使用交换链呈现时需要这个操作，因为我们指定了 
 		// DXGI_SWAP_EFFECT_FLIP_DISCARD，同时也是为了和 RTSS 兼容。使用 DirectComposition
@@ -390,7 +391,7 @@ void Renderer::OnMove() noexcept {
 }
 
 void Renderer::SwitchToolbarState() noexcept {
-	const ScalingWindow& scalingWindow = ScalingWindow::Get();
+	const ScalingWindow& scalingWindow = _scalingWindow;
 	LocalizationService& ls = LocalizationService::Get();
 
 	if (scalingWindow.Options().Is3DGameMode()) {
@@ -423,11 +424,11 @@ void Renderer::SwitchToolbarState() noexcept {
 }
 
 const RECT& Renderer::SrcRect() const noexcept {
-	return ScalingWindow::Get().SrcTracker().SrcRect();
+	return _scalingWindow.SrcTracker().SrcRect();
 }
 
 bool Renderer::_InitFrameSource() noexcept {
-	switch (ScalingWindow::Get().Options().captureMethod) {
+	switch (_scalingWindow.Options().captureMethod) {
 	case CaptureMethod::GraphicsCapture:
 		_frameSource = std::make_unique<GraphicsCaptureFrameSource>();
 		break;
@@ -447,7 +448,7 @@ bool Renderer::_InitFrameSource() noexcept {
 
 	Logger::Get().Info(StrHelper::Concat("当前捕获模式: ", _frameSource->Name()));
 
-	if (!_frameSource->Initialize(_backendResources, _backendDescriptorStore)) {
+	if (!_frameSource->Initialize(_scalingWindow, _backendResources, _backendDescriptorStore)) {
 		Logger::Get().Error("初始化 FrameSource 失败");
 		_backendInitError = ScalingError::CaptureFailed;
 		return false;
@@ -462,6 +463,7 @@ bool Renderer::_InitFrameSource() noexcept {
 }
 
 static std::optional<EffectDesc> CompileEffect(
+	const ScalingOptions& scalingOptions,
 	const EffectOption& effectOption,
 	bool noFP16,
 	bool forceInlineParams = false
@@ -470,7 +472,6 @@ static std::optional<EffectDesc> CompileEffect(
 	EffectDesc result{ .name = effectOption.name };
 
 	EffectCompilerFlags compileFlag = EffectCompilerFlags::None;
-	const ScalingOptions& scalingOptions = ScalingWindow::Get().Options();
 	if (scalingOptions.IsEffectCacheDisabled()) {
 		compileFlag |= EffectCompilerFlags::NoCache;
 	}
@@ -504,7 +505,7 @@ static std::optional<EffectDesc> CompileEffect(
 }
 
 ID3D11Texture2D* Renderer::_BuildEffects() noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow.Options();
 	const bool noFP16 = !_backendResources.IsFP16Supported() || options.IsFP16Disabled();
 
 	const SmallVectorImpl<EffectOption>& effects = options.effects;
@@ -518,7 +519,7 @@ ID3D11Texture2D* Renderer::_BuildEffects() noexcept {
 	
 	int duration = Measure([&]() {
 		Win32Helper::RunParallel([&](uint32_t id) {
-			std::optional<EffectDesc> desc = CompileEffect(effects[id], noFP16);
+			std::optional<EffectDesc> desc = CompileEffect(options, effects[id], noFP16);
 
 			auto lk = writeLock.lock_exclusive();
 			if (desc) {
@@ -542,6 +543,7 @@ ID3D11Texture2D* Renderer::_BuildEffects() noexcept {
 	ID3D11Texture2D* inOutTexture = _frameSource->GetOutput();
 	for (uint32_t i = 0; i < effectCount; ++i) {
 		if (!_effectDrawers[i].Initialize(
+			_scalingWindow,
 			_effectDescs[i],
 			effects[i],
 			_backendResources,
@@ -608,12 +610,12 @@ void Renderer::_UpdateActiveEffectDescs() noexcept {
 }
 
 bool Renderer::_ShouldAppendBicubic(ID3D11Texture2D* outTexture) noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow.Options();
 
 	D3D11_TEXTURE2D_DESC texDesc;
 	outTexture->GetDesc(&texDesc);
 	const SIZE lastOutputSize = { (LONG)texDesc.Width, (LONG)texDesc.Height };
-	const SIZE rendererSize = Win32Helper::GetSizeOfRect(ScalingWindow::Get().RendererRect());
+	const SIZE rendererSize = Win32Helper::GetSizeOfRect(_scalingWindow.RendererRect());
 
 	if (options.IsWindowedMode()) {
 		// 窗口模式缩放时使用 Bicubic 放大。Bicubic (B=0, C=0.5) 的锐利度和 Lanczos 相差无几
@@ -625,7 +627,7 @@ bool Renderer::_ShouldAppendBicubic(ID3D11Texture2D* outTexture) noexcept {
 }
 
 bool Renderer::_AppendBicubic(ID3D11Texture2D** inOutTexture) noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow.Options();
 
 	const EffectOption bicubicOption{
 		.name = "Bicubic",
@@ -636,19 +638,23 @@ bool Renderer::_AppendBicubic(ID3D11Texture2D** inOutTexture) noexcept {
 		.scalingType = options.IsWindowedMode() ? ScalingType::Fill : ScalingType::Fit
 	};
 
-	if (bicubicDesc.name.empty()) {
-		// 参数不会改变，因此可以内联
-		std::optional<EffectDesc> desc = CompileEffect(bicubicOption, true, true);
-		if (!desc) {
-			Logger::Get().Error("编译降采样效果失败");
-			return false;
-		}
+	{
+		auto lk = bicubicDescLock.lock_exclusive();
+		if (bicubicDesc.name.empty()) {
+			// 参数不会改变，因此可以内联
+			std::optional<EffectDesc> desc = CompileEffect(options, bicubicOption, true, true);
+			if (!desc) {
+				Logger::Get().Error("编译降采样效果失败");
+				return false;
+			}
 
-		bicubicDesc = std::move(*desc);
+			bicubicDesc = std::move(*desc);
+		}
 	}
 
 	EffectDrawer& bicubicDrawer = _effectDrawers.emplace_back();
 	if (!bicubicDrawer.Initialize(
+		_scalingWindow,
 		bicubicDesc,
 		bicubicOption,
 		_backendResources,
@@ -663,7 +669,7 @@ bool Renderer::_AppendBicubic(ID3D11Texture2D** inOutTexture) noexcept {
 }
 
 ID3D11Texture2D* Renderer::_ResizeEffects() noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow.Options();
 	const SmallVectorImpl<EffectOption>& effects = options.effects;
 	assert(!effects.empty());
 	const uint32_t effectCount = (uint32_t)effects.size();
@@ -671,6 +677,7 @@ ID3D11Texture2D* Renderer::_ResizeEffects() noexcept {
 	ID3D11Texture2D* inOutTexture = _frameSource->GetOutput();
 	for (uint32_t i = 0; i < effectCount; ++i) {
 		if (!_effectDrawers[i].ResizeTextures(
+			_scalingWindow,
 			_effectDescs[i],
 			effects[i],
 			_backendResources,
@@ -695,6 +702,7 @@ ID3D11Texture2D* Renderer::_ResizeEffects() noexcept {
 			};
 
 			if (!_effectDrawers.back().ResizeTextures(
+				_scalingWindow,
 				bicubicDesc,
 				bicubicOption,
 				_backendResources,
@@ -731,8 +739,8 @@ ID3D11Texture2D* Renderer::_ResizeEffects() noexcept {
 }
 
 void Renderer::_UpdateDestRect() noexcept {
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
-	OutputAlignment alignment = ScalingWindow::Get().Options().outputAlignment;
+	const RECT& rendererRect = _scalingWindow.RendererRect();
+	OutputAlignment alignment = _scalingWindow.Options().outputAlignment;
 
 	LONG destWidth;
 	LONG destHeight;
@@ -875,7 +883,7 @@ void Renderer::_BackendThreadProc() noexcept {
 			if (stepTimerStatus != StepTimerStatus::ForceNewFrame) {
 				if (fpsUpdated) {
 					// FPS 变化则要求前端重新渲染以更新叠加层，调整大小时这个操作十分必要
-					PostMessage(ScalingWindow::Get().Handle(),
+					PostMessage(_scalingWindow.Handle(),
 						CommonSharedConstants::WM_FRONTEND_RENDER, 0, 0);
 				}
 				break;
@@ -886,15 +894,17 @@ void Renderer::_BackendThreadProc() noexcept {
 		case FrameSourceState::NewFrame:
 			_BackendRender(_effectDrawers.back().GetOutputTexture());
 			// 通知前端执行渲染
-			PostMessage(ScalingWindow::Get().Handle(),
+			PostMessage(_scalingWindow.Handle(),
 				CommonSharedConstants::WM_FRONTEND_RENDER, 0, 0);
 			break;
 		case FrameSourceState::Error:
 			// 捕获出错，退出缩放
-			ScalingWindow::Dispatcher().TryEnqueue([]() {
-				ScalingWindow& scalingWindow = ScalingWindow::Get();
-				scalingWindow.ShowError(ScalingError::CaptureFailed);
-				scalingWindow.Stop();
+			_scalingWindow.Dispatcher().TryEnqueue([scalingWindow(&_scalingWindow), token(_scalingWindow.Token()), runId(_scalingWindow.RunId())]() {
+				if (token->alive.load(std::memory_order_acquire) &&
+					token->runId.load(std::memory_order_relaxed) == runId) {
+					scalingWindow->ShowError(ScalingError::CaptureFailed);
+					scalingWindow->Stop();
+				}
 			});
 
 			while (GetMessage(&msg, NULL, 0, 0)) {
@@ -924,7 +934,7 @@ HANDLE Renderer::_InitBackend() noexcept {
 		_backendThreadDispatcher = dqc.DispatcherQueue();
 	}
 
-	if (!_backendResources.Initialize(false)) {
+	if (!_backendResources.Initialize(_scalingWindow.Options(), false)) {
 		return NULL;
 	}
 	
@@ -939,7 +949,7 @@ HANDLE Renderer::_InitBackend() noexcept {
 		std::optional<float> maxFrameRate;
 		if (_frameSource->WaitType() == FrameSourceWaitType::NoWait) {
 			// 某些捕获方式不会限制捕获帧率，因此将捕获帧率限制为屏幕刷新率
-			const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+			const HWND hwndSrc = _scalingWindow.SrcTracker().Handle();
 			if (HMONITOR hMon = MonitorFromWindow(hwndSrc, MONITOR_DEFAULTTONEAREST)) {
 				MONITORINFOEX mi{ { sizeof(MONITORINFOEX) } };
 				GetMonitorInfo(hMon, &mi);
@@ -954,7 +964,7 @@ HANDLE Renderer::_InitBackend() noexcept {
 			}
 		}
 
-		const ScalingOptions& options = ScalingWindow::Get().Options();
+		const ScalingOptions& options = _scalingWindow.Options();
 		if (options.maxFrameRate) {
 			if (!maxFrameRate || *options.maxFrameRate < *maxFrameRate) {
 				maxFrameRate = options.maxFrameRate;
@@ -1081,14 +1091,12 @@ bool Renderer::_UpdateDynamicConstants() const noexcept {
 	return true;
 }
 
-static void AppendSuffixToScreenshotFilename(std::wstring& screenshotFileName) noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
-
+static void AppendSuffixToScreenshotFilename(const std::filesystem::path& screenshotsDir, std::wstring& screenshotFileName) noexcept {
 	uint32_t suffixNum = 1;
 
 	WIN32_FIND_DATA findData{};
 	wil::unique_hfind hFind(FindFirstFileEx(
-		StrHelper::Concat(options.screenshotsDir.native(), L"\\", screenshotFileName, L"*").c_str(),
+		StrHelper::Concat(screenshotsDir.native(), L"\\", screenshotFileName, L"*").c_str(),
 		FindExInfoBasic, &findData, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH));
 	if (hFind) {
 		do {
@@ -1267,16 +1275,18 @@ winrt::IAsyncOperation<int> Renderer::_TakeScreenshotImpl(
 
 	d3dDC->Unmap(stagingTex.get(), 0);
 
+	const std::filesystem::path screenshotsDir = _scalingWindow.Options().screenshotsDir;
+	const std::string screenshotFilenameTemplate = _scalingWindow.Options().screenshotFilenameTemplate;
+	const HWND hwndSrc = _scalingWindow.SrcTracker().Handle();
+
 	co_await winrt::resume_background();
 
 	// 确保截图保存目录存在
-	const ScalingOptions& options = ScalingWindow::Get().Options();
-
-	if (options.screenshotsDir.empty()) {
+	if (screenshotsDir.empty()) {
 		co_return (int)TakeScreenshotResult::InvalidDirectory;
 	}
 
-	if (!Win32Helper::CreateDir(options.screenshotsDir.c_str(), true)) {
+	if (!Win32Helper::CreateDir(screenshotsDir.c_str(), true)) {
 		Logger::Get().Error("CreateDir 失败");
 		co_return (int)TakeScreenshotResult::InvalidDirectory;
 	}
@@ -1285,8 +1295,8 @@ winrt::IAsyncOperation<int> Renderer::_TakeScreenshotImpl(
 	{
 		std::string fileNameUtf8;
 		if (!ScreenshotFilenameTemplateHelper::Apply(
-			options.screenshotFilenameTemplate,
-			ScalingWindow::Get().SrcTracker().Handle(),
+			screenshotFilenameTemplate,
+			hwndSrc,
 			fileNameUtf8
 		)) {
 			Logger::Get().Error("ScreenshotFilenameTemplateHelper::Apply 失败");
@@ -1301,12 +1311,12 @@ winrt::IAsyncOperation<int> Renderer::_TakeScreenshotImpl(
 	{
 		auto lk = lock.lock_exclusive();
 
-		AppendSuffixToScreenshotFilename(screenshotFileName);
+		AppendSuffixToScreenshotFilename(screenshotsDir, screenshotFileName);
 
 		screenshotFileName += L'.';
 		screenshotFileName += imgFormat;
 
-		std::filesystem::path screenshotPath = options.screenshotsDir / screenshotFileName;
+		std::filesystem::path screenshotPath = screenshotsDir / screenshotFileName;
 
 		if (!TextureHelper::SaveTexture(screenshotPath.c_str(), desc.Width, desc.Height,
 			format, pixelData, mapped.RowPitch)) {

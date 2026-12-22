@@ -18,6 +18,7 @@ private:
 	ImGuiFontsCacheManager() = default;
 
 	// dpi -> 字体数据
+	wil::srwlock _lock;
 	phmap::flat_hash_map<uint32_t, SmallVector<uint8_t, 0>> _cacheMap;
 };
 

@@ -6,7 +6,8 @@
 
 namespace Magpie {
 
-ScalingError PresenterBase::Initialize(HWND hwndAttach, const DeviceResources& deviceResources) noexcept {
+ScalingError PresenterBase::Initialize(ScalingWindow& scalingWindow, HWND hwndAttach, const DeviceResources& deviceResources) noexcept {
+	_scalingWindow = &scalingWindow;
 	_deviceResources = &deviceResources;
 
 	HRESULT hr = deviceResources.GetD3DDevice()->CreateFence(
@@ -32,9 +33,9 @@ ScalingError PresenterBase::Initialize(HWND hwndAttach, const DeviceResources& d
 	return ScalingError::NoError;
 }
 
-uint32_t PresenterBase::_CalcBufferCount() noexcept {
+uint32_t PresenterBase::_CalcBufferCount() const noexcept {
 	// 缓冲区数量取决于 ScalingRuntime::_ScalingThreadProc 中检查光标移动的频率
-	return ScalingWindow::Get().Options().Is3DGameMode() ? 4 : 8;
+	return _scalingWindow->Options().Is3DGameMode() ? 4 : 8;
 }
 
 void PresenterBase::_WaitForGpu() noexcept {

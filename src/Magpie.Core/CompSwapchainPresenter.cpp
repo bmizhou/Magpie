@@ -144,7 +144,7 @@ bool CompSwapchainPresenter::BeginFrame(
 			continue;
 		}
 
-		const SIZE rendererSize = Win32Helper::GetSizeOfRect(ScalingWindow::Get().RendererRect());
+		const SIZE rendererSize = Win32Helper::GetSizeOfRect(_scalingWindow->RendererRect());
 
 		D3D11_TEXTURE2D_DESC desc{};
 		desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;

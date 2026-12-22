@@ -543,8 +543,8 @@ static bool MapKeycodeToUnicode(
 
 static const std::array<std::wstring, 256>& GetKeyNames() noexcept {
 	// 取自 https://github.com/microsoft/PowerToys/blob/fa3a5f80a113568155d9c2dbbcea8af16e15afa1/src/common/interop/keyboard_layout.cpp#L63
-	static HKL previousLayout = 0;
-	static std::array<std::wstring, 256> keyboardLayoutMap;
+	thread_local HKL previousLayout = 0;
+	thread_local std::array<std::wstring, 256> keyboardLayoutMap;
 
 	// Get keyboard layout for current thread
 	const HKL layout = GetKeyboardLayout(0);

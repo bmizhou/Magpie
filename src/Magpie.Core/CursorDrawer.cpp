@@ -44,7 +44,8 @@ struct VertexPositionTexture {
 	};
 };
 
-bool CursorDrawer::Initialize(DeviceResources& deviceResources) noexcept {
+bool CursorDrawer::Initialize(ScalingWindow& scalingWindow, DeviceResources& deviceResources) noexcept {
+	_scalingWindow = &scalingWindow;
 	_deviceResources = &deviceResources;
 
 	ID3D11Device* d3dDevice = deviceResources.GetD3DDevice();
@@ -84,7 +85,7 @@ bool CursorDrawer::Initialize(DeviceResources& deviceResources) noexcept {
 }
 
 void CursorDrawer::Draw(ID3D11Texture2D* backBuffer, POINT drawOffset) noexcept {
-	const ScalingWindow& scalingWindow = ScalingWindow::Get();
+	const ScalingWindow& scalingWindow = *_scalingWindow;
 
 	bool isCursorActive = false;
 	const auto [cursorHandle, cursorPos] = _GetCursorState(isCursorActive);
@@ -329,7 +330,7 @@ std::pair<HCURSOR, POINT> CursorDrawer::_GetCursorState(bool& isActive) const no
 	assert(!isActive);
 	using namespace std::chrono;
 
-	const ScalingWindow& scalingWindow = ScalingWindow::Get();
+	const ScalingWindow& scalingWindow = *_scalingWindow;
 	const ScalingOptions& options = scalingWindow.Options();
 
 	const CursorManager& cursorManager = scalingWindow.CursorManager();

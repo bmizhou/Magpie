@@ -4,6 +4,7 @@ namespace Magpie {
 
 class DeviceResources;
 class BackendDescriptorStore;
+class ScalingWindow;
 
 enum class FrameSourceWaitType {
 	NoWait,
@@ -27,7 +28,7 @@ public:
 	FrameSourceBase(const FrameSourceBase&) = delete;
 	FrameSourceBase(FrameSourceBase&&) = delete;
 
-	bool Initialize(DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore) noexcept;
+	bool Initialize(ScalingWindow& scalingWindow, DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore) noexcept;
 
 	virtual bool Start() noexcept { return true; }
 
@@ -61,6 +62,7 @@ protected:
 	// 坐标系 1 中的 (x1, y1) 映射到 (x1 * a + bx, x2 * a + by)
 	static bool _GetMapToOriginDPI(HWND hWnd, double& a, double& bx, double& by) noexcept;
 
+	ScalingWindow* _scalingWindow = nullptr;
 	DeviceResources* _deviceResources = nullptr;
 	BackendDescriptorStore* _descriptorStore = nullptr;
 	winrt::com_ptr<ID3D11Texture2D> _output;

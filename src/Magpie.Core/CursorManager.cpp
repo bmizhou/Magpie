@@ -7,17 +7,46 @@
 #include "Win32Helper.h"
 #include <dwmapi.h>
 #include <magnification.h>
+#include <mutex>
+#include <vector>
 
 namespace Magpie {
+
+static std::mutex s_cursorGlobalMutex;
+static const CursorManager* s_captureOwner = nullptr;
+static const CursorManager* s_speedOwner = nullptr;
+static int s_globalOriginCursorSpeed = 0;
+static std::vector<const CursorManager*> s_hiddenCursorOwners;
+
+static bool IsOtherCaptureOwner(const CursorManager* self) noexcept {
+	std::lock_guard lock(s_cursorGlobalMutex);
+	return s_captureOwner != nullptr && s_captureOwner != self;
+}
+
+static bool TryAcquireCaptureOwner(const CursorManager* self) noexcept {
+	std::lock_guard lock(s_cursorGlobalMutex);
+	if (s_captureOwner != nullptr && s_captureOwner != self) {
+		return false;
+	}
+	s_captureOwner = self;
+	return true;
+}
+
+static void ReleaseCaptureOwner(const CursorManager* self) noexcept {
+	std::lock_guard lock(s_cursorGlobalMutex);
+	if (s_captureOwner == self) {
+		s_captureOwner = nullptr;
+	}
+}
 
 // 将源窗口的光标位置映射到缩放后的光标位置。当光标位于源窗口之外，与源窗口的距离不会缩放。
 // 对于光标，第一个像素映射到第一个像素，最后一个像素映射到最后一个像素，因此光标区域的缩放
 // 倍率和窗口缩放倍率不同！
-static POINT SrcToScaling(POINT pt, bool skipBorder) noexcept {
-	const Renderer& renderer = ScalingWindow::Get().Renderer();
+static POINT SrcToScaling(const ScalingWindow& scalingWindow, POINT pt, bool skipBorder) noexcept {
+	const Renderer& renderer = scalingWindow.Renderer();
 	const RECT& srcRect = renderer.SrcRect();
 	const RECT& destRect = renderer.DestRect();
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
+	const RECT& rendererRect = scalingWindow.RendererRect();
 
 	POINT result{};
 
@@ -48,8 +77,8 @@ enum class RoundMethod {
 	Ceil
 };
 
-static POINT ScalingToSrc(POINT pt, RoundMethod roundType = RoundMethod::Round) noexcept {
-	const Renderer& renderer = ScalingWindow::Get().Renderer();
+static POINT ScalingToSrc(const ScalingWindow& scalingWindow, POINT pt, RoundMethod roundType = RoundMethod::Round) noexcept {
+	const Renderer& renderer = scalingWindow.Renderer();
 	const RECT& srcRect = renderer.SrcRect();
 	const RECT& destRect = renderer.DestRect();
 
@@ -95,6 +124,9 @@ static POINT ScalingToSrc(POINT pt, RoundMethod roundType = RoundMethod::Round) 
 	return result;
 }
 
+CursorManager::CursorManager(ScalingWindow& scalingWindow) noexcept : _scalingWindow(scalingWindow) {
+}
+
 CursorManager::~CursorManager() noexcept {
 	_ShowSystemCursor(true, true);
 	_RestoreClipCursor();
@@ -106,8 +138,14 @@ CursorManager::~CursorManager() noexcept {
 			_ReliableSetCursorPos(cursorPos);
 		} else {
 			Logger::Get().Win32Error("GetCursorPos 失败");
+			_RestoreCursorSpeed();
+			ReleaseCaptureOwner(this);
+			_isUnderCapture = false;
 			_RestoreClipCursor();
 		}
+	} else {
+		_RestoreCursorSpeed();
+		ReleaseCaptureOwner(this);
 	}
 }
 
@@ -117,9 +155,9 @@ void CursorManager::Update() noexcept {
 }
 
 void CursorManager::OnScalingPosChanged() noexcept {
-	if (_isUnderCapture && !ScalingWindow::Get().SrcTracker().IsMoving()) {
+	if (_isUnderCapture && !_scalingWindow.SrcTracker().IsMoving()) {
 		// 确保光标的缩放后位置不变
-		_ReliableSetCursorPos(ScalingToSrc(_cursorPos));
+		_ReliableSetCursorPos(ScalingToSrc(_scalingWindow, _cursorPos));
 	}
 
 	_lastCompletedHitTestId = _nextHitTestId++;
@@ -135,7 +173,7 @@ void CursorManager::OnSrcStartMove() noexcept {
 	// 以防 _UpdateCursorState 错过时机没有设置 _localCursorPosOnMoving。
 	// 源窗口自己实现拖拽逻辑或标题栏上右键然后立刻左键可能遇到这种情况。
 	if (_localCursorPosOnMoving.x == std::numeric_limits<LONG>::max()) {
-		const RECT& rendererRect = ScalingWindow::Get().RendererRect();
+		const RECT& rendererRect = _scalingWindow.RendererRect();
 		_localCursorPosOnMoving.x = _cursorPos.x - rendererRect.left;
 		_localCursorPosOnMoving.y = _cursorPos.y - rendererRect.top;
 	}
@@ -159,7 +197,7 @@ void CursorManager::OnStartMove() noexcept {
 		return;
 	}
 
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
+	const RECT& rendererRect = _scalingWindow.RendererRect();
 	_localCursorPosOnMoving.x = _cursorPos.x - rendererRect.left;
 	_localCursorPosOnMoving.y = _cursorPos.y - rendererRect.top;
 }
@@ -193,7 +231,7 @@ void CursorManager::IsCursorCapturedOnOverlay(bool value) noexcept {
 }
 
 void CursorManager::_ShowSystemCursor(bool show, bool onDestory) {
-	if (ScalingWindow::Get().Options().IsDebugMode()) {
+	if (_scalingWindow.Options().IsDebugMode()) {
 		return;
 	}
 
@@ -204,38 +242,65 @@ void CursorManager::_ShowSystemCursor(bool show, bool onDestory) {
 	static const auto showSystemCursor =
 		Win32Helper::LoadFunction<void WINAPI(BOOL)>(L"user32.dll", "ShowSystemCursor");
 
-	if (showSystemCursor) {
-		showSystemCursor((BOOL)show);
-		_isSystemCursorShown = show;
-	} else {
-		// 获取 ShowSystemCursor 失败则回落到 Magnification API
-		static bool initialized = []() {
-			if (!MagInitialize()) {
-				Logger::Get().Win32Error("MagInitialize 失败");
-				return false;
+	bool shouldToggleOsCursor = false;
+	{
+		std::lock_guard lock(s_cursorGlobalMutex);
+		auto it = std::find(s_hiddenCursorOwners.begin(), s_hiddenCursorOwners.end(), this);
+		if (show) {
+			if (it != s_hiddenCursorOwners.end()) {
+				s_hiddenCursorOwners.erase(it);
+				shouldToggleOsCursor = s_hiddenCursorOwners.empty();
 			}
+		} else {
+			if (it == s_hiddenCursorOwners.end()) {
+				shouldToggleOsCursor = s_hiddenCursorOwners.empty();
+				s_hiddenCursorOwners.push_back(this);
+			}
+		}
 
-			return true;
-		}();
+		if (shouldToggleOsCursor) {
+			if (showSystemCursor) {
+				showSystemCursor((BOOL)show);
+			} else {
+				// 获取 ShowSystemCursor 失败则回落到 Magnification API
+				static bool initialized = []() {
+					if (!MagInitialize()) {
+						Logger::Get().Win32Error("MagInitialize 失败");
+						return false;
+					}
 
-		if (initialized) {
-			MagShowSystemCursor(show);
-			_isSystemCursorShown = show;
+					return true;
+				}();
+
+				if (initialized) {
+					MagShowSystemCursor(show);
+				}
+			}
 		}
 	}
 
-	ScalingWindow::Get().Renderer().OnCursorVisibilityChanged(show, onDestory);
+	_isSystemCursorShown = show;
+	_scalingWindow.Renderer().OnCursorVisibilityChanged(show, onDestory);
 }
 
 void CursorManager::_AdjustCursorSpeed() noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow.Options();
 	if (!options.IsAdjustCursorSpeed() || options.IsDebugMode()) {
 		return;
 	}
 
-	if (!SystemParametersInfo(SPI_GETMOUSESPEED, 0, &_originCursorSpeed, 0)) {
-		Logger::Get().Win32Error("获取光标移速失败");
-		return;
+	int baseSpeed = 0;
+	{
+		std::lock_guard lock(s_cursorGlobalMutex);
+		if (s_speedOwner == nullptr) {
+			if (!SystemParametersInfo(SPI_GETMOUSESPEED, 0, &s_globalOriginCursorSpeed, 0)) {
+				Logger::Get().Win32Error("获取光标移速失败");
+				return;
+			}
+		}
+		baseSpeed = s_globalOriginCursorSpeed;
+		s_speedOwner = this;
+		_originCursorSpeed = baseSpeed;
 	}
 
 	// 鼠标加速默认打开
@@ -249,7 +314,7 @@ void CursorManager::_AdjustCursorSpeed() noexcept {
 		}
 	}
 
-	const Renderer& renderer = ScalingWindow::Get().Renderer();
+	const Renderer& renderer = _scalingWindow.Renderer();
 	const SIZE srcSize = Win32Helper::GetSizeOfRect(renderer.SrcRect());
 	const SIZE destSize = Win32Helper::GetSizeOfRect(renderer.DestRect());
 	const double scale = ((double)destSize.cx / srcSize.cx + (double)destSize.cy / srcSize.cy) / 2;
@@ -259,15 +324,15 @@ void CursorManager::_AdjustCursorSpeed() noexcept {
 	// “提高指针精确度”（鼠标加速）打开时光标移速的调整为线性，否则为非线性
 	// 参见 https://liquipedia.net/counterstrike/Mouse_Settings#Windows_Sensitivity
 	if (isMouseAccelerationOn) {
-		newSpeed = std::clamp((INT)lround(_originCursorSpeed / scale), 1, 20);
+		newSpeed = std::clamp((INT)lround(baseSpeed / scale), 1, 20);
 	} else {
 		static constexpr std::array<double, 20> SENSITIVITIES = {
 			0.03125, 0.0625, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875,
 			1.0, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5
 		};
 
-		_originCursorSpeed = std::clamp(_originCursorSpeed, 1, 20);
-		double newSensitivity = SENSITIVITIES[static_cast<size_t>(_originCursorSpeed) - 1] / scale;
+		baseSpeed = std::clamp(baseSpeed, 1, 20);
+		double newSensitivity = SENSITIVITIES[static_cast<size_t>(baseSpeed) - 1] / scale;
 
 		auto it = std::lower_bound(SENSITIVITIES.begin(), SENSITIVITIES.end(),
 			newSensitivity - FLOAT_EPSILON<double>);
@@ -287,15 +352,25 @@ void CursorManager::_AdjustCursorSpeed() noexcept {
 }
 
 void CursorManager::_RestoreCursorSpeed() noexcept {
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow.Options();
 	if (!options.IsAdjustCursorSpeed() || options.IsDebugMode()) {
 		return;
 	}
 
-	if (_originCursorSpeed != 0) {
-		SystemParametersInfo(SPI_SETMOUSESPEED, 0, (PVOID)(intptr_t)_originCursorSpeed, 0);
-		_originCursorSpeed = 0;
+	int speedToRestore = 0;
+	{
+		std::lock_guard lock(s_cursorGlobalMutex);
+		if (s_speedOwner == this) {
+			speedToRestore = s_globalOriginCursorSpeed;
+			s_speedOwner = nullptr;
+			s_globalOriginCursorSpeed = 0;
+		}
 	}
+
+	if (speedToRestore != 0) {
+		SystemParametersInfo(SPI_SETMOUSESPEED, 0, (PVOID)(intptr_t)speedToRestore, 0);
+	}
+	_originCursorSpeed = 0;
 }
 
 // SetCursorPos 无法可靠移动光标，虽然调用之后立刻查询光标位置没有问题，但经过一段时
@@ -319,7 +394,7 @@ void CursorManager::_ReliableSetCursorPos(POINT pos) const noexcept {
 	// 有的窗口（比如 Magpie 主窗口）捕获光标后光标形状有时不会主动更新，发送 WM_SETCURSOR
 	// 强制更新。
 	if (_isUnderCapture) {
-		const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+		const HWND hwndSrc = _scalingWindow.SrcTracker().Handle();
 
 		HWND hwndChild;
 		int16_t ht = Win32Helper::AdvancedWindowHitTest(hwndSrc, pos, 10, &hwndChild);
@@ -330,17 +405,21 @@ void CursorManager::_ReliableSetCursorPos(POINT pos) const noexcept {
 }
 
 winrt::fire_and_forget CursorManager::_SrcHitTestAsync(POINT screenPos) noexcept {
-	const uint32_t runId = ScalingWindow::RunId();
+	const auto token = _scalingWindow.Token();
+	const uint32_t runId = _scalingWindow.RunId();
 	const uint32_t id = _nextHitTestId++;
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+	const HWND hwndSrc = _scalingWindow.SrcTracker().Handle();
+	const winrt::DispatcherQueue dispatcher = _scalingWindow.Dispatcher();
 
 	co_await winrt::resume_background();
 
 	const int16_t area = Win32Helper::AdvancedWindowHitTest(hwndSrc, screenPos, 100);
 
-	co_await ScalingWindow::Get().Dispatcher();
+	co_await dispatcher;
 
-	if (runId != ScalingWindow::RunId() || id <= _lastCompletedHitTestId) {
+	if (!token->alive.load(std::memory_order_acquire) ||
+		token->runId.load(std::memory_order_relaxed) != runId ||
+		id <= _lastCompletedHitTestId) {
 		co_return;
 	}
 
@@ -424,10 +503,10 @@ static bool PtInWindow(HWND hWnd, POINT pt) noexcept {
 	}
 
 	// 不在客户区或 ChildWindowFromPointEx 失败则检查窗口区域
-	static HRGN hRgn = CreateRectRgn(0, 0, 0, 0);
-	const int regionType = GetWindowRgn(hWnd, hRgn);
+	thread_local wil::unique_hrgn hRgn(CreateRectRgn(0, 0, 0, 0));
+	const int regionType = GetWindowRgn(hWnd, hRgn.get());
 	if (regionType == SIMPLEREGION || regionType == COMPLEXREGION) {
-		if (!PtInRegion(hRgn, pt.x - windowRect.left, pt.y - windowRect.top)) {
+		if (!PtInRegion(hRgn.get(), pt.x - windowRect.left, pt.y - windowRect.top)) {
 			return false;
 		}
 	}
@@ -472,12 +551,18 @@ static bool IsEdgeArea(int16_t area) noexcept {
 }
 
 void CursorManager::_UpdateCursorState() noexcept {
-	if (ScalingWindow::Get().IsResizingOrMoving()) {
+	if (IsOtherCaptureOwner(this)) {
+		_shouldDrawCursor = false;
+		_ShowSystemCursor(true);
+		return;
+	}
+
+	if (_scalingWindow.IsResizingOrMoving()) {
 		_RestoreClipCursor();
 		return;
 	}
 
-	if (ScalingWindow::Get().SrcTracker().IsMoving()) {
+	if (_scalingWindow.SrcTracker().IsMoving()) {
 		if (_isUnderCapture) {
 			// 防止缩放后光标超出屏幕
 			_ClipCursorOnSrcMoving();
@@ -488,8 +573,8 @@ void CursorManager::_UpdateCursorState() noexcept {
 		return;
 	}
 
-	const ScalingOptions& options = ScalingWindow::Get().Options();
-	const Renderer& renderer = ScalingWindow::Get().Renderer();
+	const ScalingOptions& options = _scalingWindow.Options();
+	const Renderer& renderer = _scalingWindow.Renderer();
 	const RECT& srcRect = renderer.SrcRect();
 	const RECT& destRect = renderer.DestRect();
 
@@ -502,13 +587,18 @@ void CursorManager::_UpdateCursorState() noexcept {
 			POINT cursorPos;
 			GetCursorPos(&cursorPos);
 			_StartCapture(cursorPos);
+			if (!_isUnderCapture) {
+				_shouldDrawCursor = false;
+				_ShowSystemCursor(true);
+				return;
+			}
 			_ReliableSetCursorPos(cursorPos);
 
 			_shouldDrawCursor = true;
 			_ShowSystemCursor(false);
 
 			// 缩放窗口始终透明
-			HWND hwndScaling = ScalingWindow::Get().Handle();
+			HWND hwndScaling = _scalingWindow.Handle();
 			SetWindowLong(hwndScaling, GWL_EXSTYLE,
 				GetWindowExStyle(hwndScaling) | WS_EX_TRANSPARENT);
 		}
@@ -524,7 +614,7 @@ void CursorManager::_UpdateCursorState() noexcept {
 		return;
 	}
 
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+	const HWND hwndSrc = _scalingWindow.SrcTracker().Handle();
 
 	{
 		// 如果前台窗口捕获了光标，应避免在光标移入/移出缩放窗口或叠加层时跳跃。为了解决
@@ -548,7 +638,7 @@ void CursorManager::_UpdateCursorState() noexcept {
 			if (info.hwndCapture == hwndSrc &&
 				_localCursorPosOnMoving.x == std::numeric_limits<LONG>::max())
 			{
-				const RECT& rendererRect = ScalingWindow::Get().RendererRect();
+				const RECT& rendererRect = _scalingWindow.RendererRect();
 				_localCursorPosOnMoving.x = _cursorPos.x - rendererRect.left;
 				_localCursorPosOnMoving.y = _cursorPos.y - rendererRect.top;
 			}
@@ -571,10 +661,10 @@ void CursorManager::_UpdateCursorState() noexcept {
 		}
 	}
 
-	const HWND hwndScaling = ScalingWindow::Get().Handle();
+	const HWND hwndScaling = _scalingWindow.Handle();
 	// 复制是特意的，用于检查缩放窗口的位置和尺寸更改
-	const RECT rendererRect = ScalingWindow::Get().RendererRect();
-	const bool isSrcFocused = ScalingWindow::Get().SrcTracker().IsFocused();
+	const RECT rendererRect = _scalingWindow.RendererRect();
+	const bool isSrcFocused = _scalingWindow.SrcTracker().IsFocused();
 	
 	const DWORD style = GetWindowExStyle(hwndScaling);
 
@@ -602,7 +692,7 @@ void CursorManager::_UpdateCursorState() noexcept {
 		// 
 		///////////////////////////////////////////////////////////
 
-		HWND hwndCur = WindowFromPoint(hwndScaling, rendererRect, SrcToScaling(cursorPos, isSrcFocused), false);
+		HWND hwndCur = WindowFromPoint(hwndScaling, rendererRect, SrcToScaling(_scalingWindow, cursorPos, isSrcFocused), false);
 		_shouldDrawCursor = hwndCur == hwndScaling;
 
 		if (_shouldDrawCursor) {
@@ -826,17 +916,17 @@ void CursorManager::_ClipCursorForMonitors(POINT cursorPos) noexcept {
 		_RestoreClipCursor();
 	}
 
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
-	const Renderer& renderer = ScalingWindow::Get().Renderer();
+	const RECT& rendererRect = _scalingWindow.RendererRect();
+	const Renderer& renderer = _scalingWindow.Renderer();
 	const RECT& srcRect = renderer.SrcRect();
 	const RECT& destRect = renderer.DestRect();
 
-	const bool isSrcFocused = ScalingWindow::Get().SrcTracker().IsFocused();
+	const bool isSrcFocused = _scalingWindow.SrcTracker().IsFocused();
 
 	// 根据当前光标位置的四个方向有无屏幕来确定应该在哪些方向限制光标，但这无法
 	// 处理屏幕之间存在间隙的情况。解决办法是 _StopCapture 只在目标位置存在屏幕时才取消捕获，
 	// 当光标试图移动到间隙中时将被挡住。如果光标的速度足以跨越间隙，则它依然可以在屏幕间移动。
-	const POINT scaledPos = _isUnderCapture ? SrcToScaling(cursorPos, true) : cursorPos;
+	const POINT scaledPos = _isUnderCapture ? SrcToScaling(_scalingWindow, cursorPos, true) : cursorPos;
 
 	RECT clips{ LONG_MIN, LONG_MIN, LONG_MAX, LONG_MAX };
 
@@ -954,15 +1044,15 @@ void CursorManager::_ClipCursorForMonitors(POINT cursorPos) noexcept {
 }
 
 void CursorManager::_ClipCursorOnSrcMoving() noexcept {
-	assert(ScalingWindow::Get().SrcTracker().IsMoving() && _isUnderCapture);
+	assert(_scalingWindow.SrcTracker().IsMoving() && _isUnderCapture);
 	assert(_localCursorPosOnMoving.x != std::numeric_limits<LONG>::max());
 
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
+	const RECT& rendererRect = _scalingWindow.RendererRect();
 	const POINT scaledPos = {
 		_localCursorPosOnMoving.x + rendererRect.left,
 		_localCursorPosOnMoving.y + rendererRect.top
 	};
-	const POINT originPos = ScalingToSrc(scaledPos);
+	const POINT originPos = ScalingToSrc(_scalingWindow, scaledPos);
 
 	RECT clips{ LONG_MIN, LONG_MIN, LONG_MAX, LONG_MAX };
 
@@ -972,7 +1062,7 @@ void CursorManager::_ClipCursorOnSrcMoving() noexcept {
 		// 源窗口将无法继续移动。还需检查窗口样式，以和 OS 保持一致，见
 		// https://github.com/Blinue/nt5src/blob/daad8a087a4e75422ec96b7911f1df4669989611/Source/XPSP1/NT/windows/core/ntuser/kernel/movesize.c#L1142
 		if (monitorRects.size() == 1) {
-			const DWORD exStyle = GetWindowExStyle(ScalingWindow::Get().SrcTracker().Handle());
+			const DWORD exStyle = GetWindowExStyle(_scalingWindow.SrcTracker().Handle());
 			if ((exStyle & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) == 0) {
 				// 获取主显示器句柄，来自 https://devblogs.microsoft.com/oldnewthing/20141106-00/?p=43683
 				const HMONITOR hMon = MonitorFromWindow(NULL, MONITOR_DEFAULTTOPRIMARY);
@@ -1054,7 +1144,7 @@ void CursorManager::_UpdateCursorPos() noexcept {
 		}
 
 		if (ci.flags == CURSOR_SHOWING) {
-			if (ScalingWindow::Get().Options().IsWindowedMode()) {
+			if (_scalingWindow.Options().IsWindowedMode()) {
 				_hCursor = ci.hCursor;
 			} else {
 				// 全屏模式缩放时我们阻止了源窗口四周可调整尺寸的区域，这使得鼠标从客户区移到边框
@@ -1093,19 +1183,19 @@ void CursorManager::_UpdateCursorPos() noexcept {
 	}
 
 	// 拖拽源窗口时肯定处于捕获状态
-	const bool isSrcMoving = _isUnderCapture && ScalingWindow::Get().SrcTracker().IsMoving();
+	const bool isSrcMoving = _isUnderCapture && _scalingWindow.SrcTracker().IsMoving();
 	// 拖拽缩放窗口时肯定不处于捕获状态而且光标在工具栏上
 	const bool isScalingMoving = !_isUnderCapture &&
-		ScalingWindow::Get().IsResizingOrMoving() &&
+		_scalingWindow.IsResizingOrMoving() &&
 		_localCursorPosOnMoving.x != std::numeric_limits<LONG>::max();
 	
 	if (isSrcMoving || isScalingMoving) {
 		// 拖拽源窗口和缩放窗口时确保光标位置稳定
-		const RECT& rendererRect = ScalingWindow::Get().RendererRect();
+		const RECT& rendererRect = _scalingWindow.RendererRect();
 		_cursorPos.x = _localCursorPosOnMoving.x + rendererRect.left;
 		_cursorPos.y = _localCursorPosOnMoving.y + rendererRect.top;
 	} else if (_isUnderCapture) {
-		_cursorPos = SrcToScaling(_cursorPos, false);
+		_cursorPos = SrcToScaling(_scalingWindow, _cursorPos, false);
 	}
 }
 
@@ -1114,7 +1204,11 @@ void CursorManager::_StartCapture(POINT& cursorPos) noexcept {
 		return;
 	}
 
-	const Renderer& renderer = ScalingWindow::Get().Renderer();
+	if (!TryAcquireCaptureOwner(this)) {
+		return;
+	}
+
+	const Renderer& renderer = _scalingWindow.Renderer();
 	const RECT& destRect = renderer.DestRect();
 
 	// 在以下情况下进入捕获状态:
@@ -1130,7 +1224,7 @@ void CursorManager::_StartCapture(POINT& cursorPos) noexcept {
 	_AdjustCursorSpeed();
 
 	// 移动光标位置，应跳过黑边
-	cursorPos = ScalingToSrc(POINT{
+	cursorPos = ScalingToSrc(_scalingWindow, POINT{
 		std::clamp(cursorPos.x, destRect.left, destRect.right - 1),
 		std::clamp(cursorPos.y, destRect.top, destRect.bottom - 1)
 	});
@@ -1154,16 +1248,17 @@ bool CursorManager::_StopCapture(POINT& cursorPos, bool onDestroy) noexcept {
 	//
 	// 在有黑边的情况下自动将光标调整到全屏窗口外
 
-	POINT newCursorPos = SrcToScaling(cursorPos, ScalingWindow::Get().SrcTracker().IsFocused());
+	POINT newCursorPos = SrcToScaling(_scalingWindow, cursorPos, _scalingWindow.SrcTracker().IsFocused());
 
 	if (onDestroy || MonitorFromPoint(newCursorPos, MONITOR_DEFAULTTONULL)) {
 		cursorPos = newCursorPos;
 		_RestoreCursorSpeed();
+		ReleaseCaptureOwner(this);
 		_isUnderCapture = false;
 		return true;
 	} else {
 		// 目标位置不存在屏幕，则将光标限制在源窗口内
-		const RECT& srcRect = ScalingWindow::Get().Renderer().SrcRect();
+		const RECT& srcRect = _scalingWindow.Renderer().SrcRect();
 
 		cursorPos.x = std::clamp(cursorPos.x, srcRect.left, srcRect.right - 1);
 		cursorPos.y = std::clamp(cursorPos.y, srcRect.top, srcRect.bottom - 1);
@@ -1173,7 +1268,7 @@ bool CursorManager::_StopCapture(POINT& cursorPos, bool onDestroy) noexcept {
 }
 
 void CursorManager::_SetClipCursor(const RECT& clipRect, bool is3DGameMode) noexcept {
-	if (ScalingWindow::Get().Options().IsDebugMode()) {
+	if (_scalingWindow.Options().IsDebugMode()) {
 		return;
 	}
 

@@ -4,6 +4,7 @@
 namespace Magpie {
 
 class DeviceResources;
+class ScalingWindow;
 
 class CursorDrawer {
 public:
@@ -11,7 +12,7 @@ public:
 	CursorDrawer(const CursorDrawer&) = delete;
 	CursorDrawer(CursorDrawer&&) = delete;
 
-	bool Initialize(DeviceResources& deviceResources) noexcept;
+	bool Initialize(ScalingWindow& scalingWindow, DeviceResources& deviceResources) noexcept;
 
 	void Draw(ID3D11Texture2D* backBuffer, POINT drawOffset) noexcept;
 
@@ -55,6 +56,7 @@ private:
 
 	bool _SetPremultipliedAlphaBlend() noexcept;
 
+	ScalingWindow* _scalingWindow = nullptr;
 	DeviceResources* _deviceResources = nullptr;
 
 	phmap::flat_hash_map<HCURSOR, _CursorInfo> _cursorInfos;

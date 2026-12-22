@@ -11,10 +11,11 @@
 namespace Magpie {
 
 class FrameSourceBase;
+class ScalingWindow;
 
 class Renderer {
 public:
-	Renderer() noexcept;
+	explicit Renderer(ScalingWindow& scalingWindow) noexcept;
 	~Renderer() noexcept;
 
 	Renderer(const Renderer&) = delete;
@@ -99,6 +100,8 @@ private:
 		uint32_t outputIdx,
 		std::wstring& screenshotFileName
 	) noexcept;
+
+	ScalingWindow& _scalingWindow;
 
 	// 只能由前台线程访问
 	DeviceResources _frontendResources;

@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "OverlayHelper.h"
 #include "EffectDesc.h"
+#include <mutex>
 #include <random>
 
 namespace Magpie {
@@ -89,10 +90,11 @@ const ImWchar* OverlayHelper::GetGlyphRangesChineseSimplifiedOfficial() noexcept
 		0xFF00, 0xFFEF  // Half-width characters
 	};
 	static ImWchar fullRanges[IM_ARRAYSIZE(baseRanges) + IM_ARRAYSIZE(accumulativeOffsetsFrom0x4E00) * 2 + 1] = { 0 };
-	if (!fullRanges[0]) {
+	static std::once_flag initFlag;
+	std::call_once(initFlag, []() {
 		memcpy(fullRanges, baseRanges, sizeof(baseRanges));
 		UnpackAccumulativeOffsetsIntoRanges(0x4E00, accumulativeOffsetsFrom0x4E00, IM_ARRAYSIZE(accumulativeOffsetsFrom0x4E00), fullRanges + IM_ARRAYSIZE(baseRanges));
-	}
+	});
 	return &fullRanges[0];
 }
 
@@ -186,10 +188,11 @@ const ImWchar* OverlayHelper::GetGlyphRangesChineseTraditionalOfficial() noexcep
 		0xFF00, 0xFFEF  // Half-width characters
 	};
 	static ImWchar fullRanges[IM_ARRAYSIZE(baseRanges) + IM_ARRAYSIZE(accumulativeOffsetsFrom0x4E00) * 2 + 1] = { 0 };
-	if (!fullRanges[0]) {
+	static std::once_flag initFlag;
+	std::call_once(initFlag, []() {
 		memcpy(fullRanges, baseRanges, sizeof(baseRanges));
 		UnpackAccumulativeOffsetsIntoRanges(0x4E00, accumulativeOffsetsFrom0x4E00, IM_ARRAYSIZE(accumulativeOffsetsFrom0x4E00), fullRanges + IM_ARRAYSIZE(baseRanges));
-	}
+	});
 	return &fullRanges[0];
 }
 

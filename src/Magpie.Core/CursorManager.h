@@ -2,9 +2,11 @@
 
 namespace Magpie {
 
+class ScalingWindow;
+
 class CursorManager {
 public:
-	CursorManager() = default;
+	explicit CursorManager(ScalingWindow& scalingWindow) noexcept;
 	CursorManager(const CursorManager&) = delete;
 	CursorManager(CursorManager&&) = delete;
 
@@ -84,6 +86,8 @@ private:
 	void _SetClipCursor(const RECT& clipRect, bool is3DGameMode = false) noexcept;
 
 	void _RestoreClipCursor() noexcept;
+
+	ScalingWindow& _scalingWindow;
 
 	HCURSOR _hCursor = NULL;
 	POINT _cursorPos{ std::numeric_limits<LONG>::max() };

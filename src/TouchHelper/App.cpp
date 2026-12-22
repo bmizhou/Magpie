@@ -138,13 +138,51 @@ LRESULT CALLBACK App::_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
 	return Get()._MessageHandler(msg, wParam, lParam);
 }
 
+static HWND FindVisibleScalingWindow() noexcept {
+	HWND found = NULL;
+	EnumWindows([](HWND hWnd, LPARAM lParam) -> BOOL {
+		if (!IsWindowVisible(hWnd)) {
+			return TRUE;
+		}
+		wchar_t className[64]{};
+		if (GetClassName(hWnd, className, (int)std::size(className)) > 0 &&
+			wcscmp(className, CommonSharedConstants::SCALING_WINDOW_CLASS_NAME) == 0) {
+			HWND* out = (HWND*)lParam;
+			if (!*out) {
+				*out = hWnd;
+			}
+			// 优先选择源窗口位于前台的缩放窗口
+			if ((HWND)GetProp(hWnd, L"Magpie.SrcHWND") == GetForegroundWindow()) {
+				*out = hWnd;
+				return FALSE;
+			}
+		}
+		return TRUE;
+	}, (LPARAM)&found);
+	return found;
+}
+
 LRESULT App::_MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
 	if (msg == WM_MAGPIE_SCALINGCHANGED) {
 		if (wParam == 0) {
-			// 缩放结束
-			_hwndScaling = NULL;
+			// 多窗口支持：如果当前跟踪的缩放窗口仍可见且源窗口仍在前台（lParam==1）
+			// 或依然存在其他可见缩放窗口（lParam==0），不要误禁用触控变换
+			if (lParam == 1) {
+				if (_hwndScaling && IsWindow(_hwndScaling) && IsWindowVisible(_hwndScaling)) {
+					HWND hwndSrc = (HWND)GetProp(_hwndScaling, L"Magpie.SrcHWND");
+					if (hwndSrc && hwndSrc != GetForegroundWindow()) {
+						_hwndScaling = FindVisibleScalingWindow();
+					}
+				} else {
+					_hwndScaling = FindVisibleScalingWindow();
+				}
+			} else {
+				if (!_hwndScaling || !IsWindow(_hwndScaling) || !IsWindowVisible(_hwndScaling)) {
+					_hwndScaling = FindVisibleScalingWindow();
+				}
+			}
 		} else if (wParam == 1) {
-			// 缩放开始
+			// 缩放开始或回到前台
 			_hwndScaling = (HWND)lParam;
 		}
 
@@ -184,8 +222,7 @@ LRESULT App::_MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
 
 		// 检查 Magpie 是否正在缩放，注意如果缩放窗口尚未显示视为没有缩放，此时
 		// 缩放窗口正在初始化，会在完成后广播 WM_MAGPIE_SCALINGCHANGED 消息
-		HWND hwndFound = FindWindow(CommonSharedConstants::SCALING_WINDOW_CLASS_NAME, nullptr);
-		if (hwndFound && IsWindowVisible(hwndFound)) {
+		if (HWND hwndFound = FindVisibleScalingWindow()) {
 			_hwndScaling = hwndFound;
 			_UpdateInputTransform();
 		}

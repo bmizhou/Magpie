@@ -2,29 +2,40 @@
 #include "BaseWindow.h"
 #include "KeepScreenOnHelper.h"
 #include "ScalingOptions.h"
-#include "Singleton.h"
 #include "SrcTracker.h"
+#include <atomic>
+#include <memory>
 
 namespace Magpie {
 
 class CursorManager;
 
-class ScalingWindow final : public BaseWindow<ScalingWindow>, public Singleton<ScalingWindow> {
+class ScalingWindow final : public BaseWindow<ScalingWindow> {
 	using base_type = BaseWindow<ScalingWindow>;
 	friend base_type;
-	friend Singleton<ScalingWindow>;
 
 public:
+	struct RunToken {
+		std::atomic<uint32_t> runId{ 0 };
+		std::atomic<bool> alive{ true };
+	};
+
+	explicit ScalingWindow(const winrt::DispatcherQueue& dispatcher) noexcept;
+	~ScalingWindow() noexcept;
+
+	ScalingWindow(const ScalingWindow&) = delete;
+	ScalingWindow(ScalingWindow&&) = delete;
+
 	// 用于检查当前缩放是否结束
-	static uint32_t RunId() noexcept {
-		return _runId.load(std::memory_order_relaxed);
+	uint32_t RunId() const noexcept {
+		return _runToken->runId.load(std::memory_order_relaxed);
 	}
 
-	static void Dispatcher(const winrt::DispatcherQueue& value) noexcept {
-		_dispatcher = value;
+	const std::shared_ptr<RunToken>& Token() const noexcept {
+		return _runToken;
 	}
 
-	static const winrt::DispatcherQueue& Dispatcher() noexcept {
+	const winrt::DispatcherQueue& Dispatcher() const noexcept {
 		return _dispatcher;
 	}
 
@@ -100,9 +111,6 @@ protected:
 	LRESULT _MessageHandler(UINT msg, WPARAM wParam, LPARAM lParam) noexcept;
 
 private:
-	ScalingWindow() noexcept;
-	~ScalingWindow() noexcept;
-
 	ScalingError _StartImpl(HWND hwndSrc) noexcept;
 
 	// 确保渲染窗口长宽比不变，且限制最小和最大尺寸。必须提供 width 和 height 之一，另一个
@@ -167,8 +175,8 @@ private:
 
 	void _DelayedStop(bool onSrcHung = false, bool onSrcRepositioning = false) const noexcept;
 
-	static inline std::atomic<uint32_t> _runId;
-	static inline winrt::DispatcherQueue _dispatcher{ nullptr };
+	std::shared_ptr<RunToken> _runToken;
+	winrt::DispatcherQueue _dispatcher{ nullptr };
 
 	RECT _windowRect{};
 	RECT _rendererRect{};

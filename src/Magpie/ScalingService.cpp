@@ -22,9 +22,7 @@ namespace Magpie {
 ScalingService::~ScalingService() {}
 
 void ScalingService::Initialize() {
-	_scalingRuntime.emplace();
-	_scalingRuntime->StateChanged(
-		std::bind_front(&ScalingService::_ScalingRuntime_StateChanged, this));
+	_initialized = true;
 
 	const winrt::DispatcherQueue& dispatcher = App::Get().Dispatcher();
 
@@ -45,15 +43,18 @@ void ScalingService::Initialize() {
 }
 
 void ScalingService::Uninitialize() noexcept {
-	if (!_scalingRuntime) {
+	if (!_initialized) {
 		return;
 	}
+	_initialized = false;
 
 	_checkForegroundTimer.Stop();
 	_countDownTimer.Stop();
-	_scalingRuntime.reset();
-
 	_shortcutActivatedRevoker.Revoke();
+
+	auto runtimes = std::move(_scalingRuntimes);
+	_scalingRuntimes.clear();
+	runtimes.clear();
 }
 
 void ScalingService::StartTimer(bool windowedMode) {
@@ -90,7 +91,38 @@ double ScalingService::SecondsLeft() const noexcept {
 
 bool ScalingService::IsScaling() const noexcept {
 	// 等待状态视为未缩放
-	return _scalingRuntime->State() == ScalingState::Scaling;
+	for (const auto& [hwnd, runtime] : _scalingRuntimes) {
+		if (runtime && runtime->State() == ScalingState::Scaling) {
+			return true;
+		}
+	}
+	return false;
+}
+
+ScalingRuntime* ScalingService::_FindRuntime(HWND hWnd) const noexcept {
+	auto it = _scalingRuntimes.find(hWnd);
+	return it != _scalingRuntimes.end() ? it->second.get() : nullptr;
+}
+
+ScalingRuntime* ScalingService::_GetTargetRuntime() const noexcept {
+	const HWND hwndFore = GetForegroundWindow();
+	if (hwndFore) {
+		if (ScalingRuntime* runtime = _FindRuntime(hwndFore)) {
+			return runtime;
+		}
+	}
+
+	// 前台窗口未在缩放时，如果仅有一个正在缩放的窗口则作用于它
+	ScalingRuntime* singleScaling = nullptr;
+	for (const auto& [hwnd, runtime] : _scalingRuntimes) {
+		if (runtime && runtime->State() == ScalingState::Scaling) {
+			if (singleScaling) {
+				return nullptr;
+			}
+			singleScaling = runtime.get();
+		}
+	}
+	return singleScaling;
 }
 
 void ScalingService::CheckForeground() {
@@ -104,24 +136,24 @@ void ScalingService::_ShortcutService_ShortcutPressed(ShortcutAction action) {
 	case ShortcutAction::WindowedModeScale:
 	{
 		const bool isWindowdMode = action == ShortcutAction::WindowedModeScale;
-
-		if (_scalingRuntime->State() == ScalingState::Scaling) {
-			_scalingRuntime->ToggleScaling(isWindowdMode);
-		} else {
-			_ScaleForegroundWindow(isWindowdMode);
+		if (const HWND hwndFore = GetForegroundWindow()) {
+			_HandleScaleAction(hwndFore, isWindowdMode);
 		}
-
 		break;
 	}
 	case ShortcutAction::Toolbar:
 	{
-		_scalingRuntime->SwitchToolbarState();
+		if (ScalingRuntime* runtime = _GetTargetRuntime()) {
+			runtime->SwitchToolbarState();
+		}
 		break;
 	}
 	case ShortcutAction::TakeScreenshot:
 	{
-		_scalingRuntime->TakeScreenshot();
-		break;	
+		if (ScalingRuntime* runtime = _GetTargetRuntime()) {
+			runtime->TakeScreenshot();
+		}
+		break;
 	}
 	default:
 		break;
@@ -250,18 +282,28 @@ void ScalingService::_CheckForegroundTimer_Tick(const winrt::DispatcherQueueTime
 		return;
 	}
 
-	if (hwndFore != _hwndCurSrc) {
+	if (!_FindRuntime(hwndFore)) {
 		// 检查自动缩放
 		const Profile* profile = ProfileService::Get().GetProfileForWindow(hwndFore, true);
-		// 正在缩放窗口时禁止自动缩放它的弹窗
-		if (profile && !(_hwndCurSrc && IsPopupWindow(hwndFore, _hwndCurSrc))) {
-			// 如果窗口处于某种中间状态则跳过此次检查
-			if (!IsReadyForScaling(hwndFore)) {
-				return;
+		if (profile) {
+			// 正在缩放窗口时禁止自动缩放它的弹窗
+			bool isPopupOfScalingWindow = false;
+			for (const auto& [hwndSrc, runtime] : _scalingRuntimes) {
+				if (runtime && runtime->State() != ScalingState::Idle && IsPopupWindow(hwndFore, hwndSrc)) {
+					isPopupOfScalingWindow = true;
+					break;
+				}
 			}
 
-			// 自动缩放可以终止当前缩放
-			_StartScale(hwndFore, *profile, profile->autoScale == AutoScale::Windowed, true);
+			if (!isPopupOfScalingWindow) {
+				// 如果窗口处于某种中间状态则跳过此次检查
+				if (!IsReadyForScaling(hwndFore)) {
+					return;
+				}
+
+				// 多窗口支持：自动缩放不会终止其他窗口的缩放
+				_StartScale(hwndFore, *profile, profile->autoScale == AutoScale::Windowed, false);
+			}
 		}
 	}
 
@@ -269,24 +311,51 @@ void ScalingService::_CheckForegroundTimer_Tick(const winrt::DispatcherQueueTime
 	_hwndChecked = hwndFore;
 }
 
-void ScalingService::_ScalingRuntime_StateChanged(ScalingState value) {
-	App::Get().Dispatcher().TryEnqueue([this, value]() {
+void ScalingService::_ScalingRuntime_StateChanged(HWND hwndSrc, ScalingRuntime* runtime, ScalingState value) {
+	App::Get().Dispatcher().TryEnqueue([this, hwndSrc, runtime, value]() {
+		if (!_initialized) {
+			return;
+		}
+
+		auto it = _scalingRuntimes.find(hwndSrc);
+		if (it == _scalingRuntimes.end() || it->second.get() != runtime) {
+			return;
+		}
+
 		if (value == ScalingState::Scaling) {
 			StopTimer();
 		} else if (value == ScalingState::Idle) {
 			// 缩放结束后源窗口位于前台则不要检查自动缩放，用户可能刚通过快捷键或
 			// 工具栏终止缩放。_CheckForegroundTimer_Tick 也实现了类似功能，但它
 			// 的触发频率较低，容易错过时机。
-			if (GetForegroundWindow() == _hwndCurSrc) {
-				_hwndChecked = _hwndCurSrc;
+			if (GetForegroundWindow() == hwndSrc) {
+				_hwndChecked = hwndSrc;
 			}
 
-			// 缩放结束后清空 _hwndCurSrc，等待状态下则保留
-			_hwndCurSrc = NULL;
+			// 取出后从容器中移除，再销毁（等待缩放线程退出），避免容器在销毁期间处于不一致状态
+			std::unique_ptr<ScalingRuntime> finished = std::move(it->second);
+			_scalingRuntimes.erase(it);
+			finished.reset();
 		}
 
-		IsScalingChanged.Invoke(value == ScalingState::Scaling);
+		IsScalingChanged.Invoke(IsScaling());
 	});
+}
+
+void ScalingService::_HandleScaleAction(HWND hWnd, bool windowedMode) {
+	if (ScalingRuntime* runtime = _FindRuntime(hWnd)) {
+		const ScalingState state = runtime->State();
+		if (state == ScalingState::Scaling) {
+			runtime->ToggleScaling(windowedMode);
+			return;
+		} else if (state == ScalingState::Waiting) {
+			runtime->Stop();
+			return;
+		}
+	}
+
+	const Profile& profile = *ProfileService::Get().GetProfileForWindow(hWnd, false);
+	_StartScale(hWnd, profile, windowedMode, false);
 }
 
 void ScalingService::_ScaleForegroundWindow(bool windowedMode) {
@@ -295,8 +364,7 @@ void ScalingService::_ScaleForegroundWindow(bool windowedMode) {
 		return;
 	}
 
-	const Profile& profile = *ProfileService::Get().GetProfileForWindow(hWnd, false);
-	_StartScale(hWnd, profile, windowedMode, false);
+	_HandleScaleAction(hWnd, windowedMode);
 }
 
 void ScalingService::_StartScale(HWND hWnd, const Profile& profile, bool windowedMode, bool force) {
@@ -309,9 +377,11 @@ void ScalingService::_StartScale(HWND hWnd, const Profile& profile, bool windowe
 }
 
 ScalingError ScalingService::_StartScaleImpl(HWND hWnd, const Profile& profile, bool windowedMode, bool force) {
-	// ScalingRuntime::Start 会检查是否正在缩放，这里提前检查以避免无效操作
-	if (!force && _scalingRuntime->State() == ScalingState::Scaling) {
-		return ScalingError::NoError;
+	// 多窗口支持：仅当同一个源窗口已在缩放且 force 为假时忽略
+	if (ScalingRuntime* existing = _FindRuntime(hWnd)) {
+		if (!force && existing->State() == ScalingState::Scaling) {
+			return ScalingError::NoError;
+		}
 	}
 
 	if (WindowHelper::IsForbiddenSystemWindow(hWnd)) {
@@ -488,11 +558,25 @@ ScalingError ScalingService::_StartScaleImpl(HWND hWnd, const Profile& profile, 
 		);
 	};
 
-	if (!_scalingRuntime->Start(hWnd, std::move(options), force)) {
+	ScalingRuntime* runtime = _FindRuntime(hWnd);
+	bool isNewRuntime = false;
+	if (!runtime) {
+		auto newRuntime = std::make_unique<ScalingRuntime>();
+		runtime = newRuntime.get();
+		newRuntime->StateChanged([this, hWnd, runtime](ScalingState value) {
+			_ScalingRuntime_StateChanged(hWnd, runtime, value);
+		});
+		_scalingRuntimes.emplace(hWnd, std::move(newRuntime));
+		isNewRuntime = true;
+	}
+
+	if (!runtime->Start(hWnd, std::move(options), force)) {
+		if (isNewRuntime) {
+			_scalingRuntimes.erase(hWnd);
+		}
 		return ScalingError::ScalingFailedGeneral;
 	}
 
-	_hwndCurSrc = hWnd;
 	return ScalingError::NoError;
 }
 

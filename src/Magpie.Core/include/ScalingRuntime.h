@@ -1,5 +1,7 @@
 #pragma once
 #include "Event.h"
+#include <atomic>
+#include <thread>
 
 namespace Magpie {
 
@@ -28,6 +30,10 @@ public:
 		return _state.load(std::memory_order_relaxed);
 	}
 
+	HWND SrcWindow() const noexcept {
+		return _hwndSrc.load(std::memory_order_relaxed);
+	}
+
 	// 调用者应处理线程同步
 	MultithreadEvent<ScalingState> StateChanged;
 
@@ -47,6 +53,9 @@ private:
 	bool _dispatcherInitializedCache = false;
 
 	std::atomic<ScalingState> _state{ ScalingState::Idle };
+	std::atomic<HWND> _hwndSrc{ NULL };
+	// 仅在缩放线程中读写
+	class ScalingWindow* _scalingWindow = nullptr;
 };
 
 }

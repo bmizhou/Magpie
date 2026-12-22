@@ -8,6 +8,7 @@
 namespace Magpie {
 
 struct EffectDesc;
+class ScalingWindow;
 
 class OverlayDrawer {
 public:
@@ -15,7 +16,7 @@ public:
 	OverlayDrawer(const OverlayDrawer&) = delete;
 	OverlayDrawer(OverlayDrawer&&) = delete;
 
-	bool Initialize(DeviceResources& deviceResources, OverlayOptions& overlayOptions) noexcept;
+	bool Initialize(ScalingWindow& scalingWindow, DeviceResources& deviceResources, OverlayOptions& overlayOptions) noexcept;
 	
 	void Draw(
 		uint32_t count,
@@ -92,6 +93,7 @@ private:
 
 	void _ClearStatesIfNoVisibleWindow() noexcept;
 
+	ScalingWindow* _scalingWindow = nullptr;
 	OverlayOptions* _overlayOptions = nullptr;
 	float _dpiScale = 1.0f;
 

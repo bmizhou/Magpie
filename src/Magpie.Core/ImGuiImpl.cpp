@@ -10,9 +10,23 @@
 #include "Win32Helper.h"
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <mutex>
 #include <ranges>
 
 namespace Magpie {
+
+static std::recursive_mutex s_imguiMutex;
+
+ImGuiImpl::ContextScope::ContextScope(ImGuiContext* context) noexcept {
+	s_imguiMutex.lock();
+	_prevContext = ImGui::GetCurrentContext();
+	ImGui::SetCurrentContext(context);
+}
+
+ImGuiImpl::ContextScope::~ContextScope() noexcept {
+	ImGui::SetCurrentContext(_prevContext);
+	s_imguiMutex.unlock();
+}
 
 static bool operator==(const ImVec2& l, const ImVec2& r) noexcept {
 	return l.x == r.x && l.y == r.y;
@@ -32,12 +46,15 @@ static const char* GetWindowIDFromName(const char* name) noexcept {
 }
 
 ImGuiImpl::~ImGuiImpl() noexcept {
-	if (ImGui::GetCurrentContext()) {
-		ImGui::DestroyContext();
+	if (_context) {
+		ContextScope scope(_context);
+		ImGui::DestroyContext(_context);
+		_context = nullptr;
 	}
 }
 
-bool ImGuiImpl::Initialize(DeviceResources& deviceResources) noexcept {
+bool ImGuiImpl::Initialize(ScalingWindow& scalingWindow, DeviceResources& deviceResources) noexcept {
+	_scalingWindow = &scalingWindow;
 #ifdef _DEBUG
 	// 检查 ImGUI 版本是否匹配
 	if (!IMGUI_CHECKVERSION()) {
@@ -46,7 +63,9 @@ bool ImGuiImpl::Initialize(DeviceResources& deviceResources) noexcept {
 	}
 #endif
 
-	ImGui::CreateContext();
+	std::lock_guard lock(s_imguiMutex);
+	_context = ImGui::CreateContext();
+	ContextScope scope(_context);
 
 	ImGuiIO& io = ImGui::GetIO();
 	io.BackendPlatformName = "Magpie";
@@ -67,6 +86,7 @@ bool ImGuiImpl::Initialize(DeviceResources& deviceResources) noexcept {
 }
 
 bool ImGuiImpl::BuildFonts() noexcept {
+	ContextScope scope(_context);
 	return _backend.BuildFonts();
 }
 
@@ -75,10 +95,11 @@ void ImGuiImpl::NewFrame(
 	float fittsLawAdjustment,
 	float dpiScale
 ) noexcept {
+	ContextScope scope(_context);
 	ImGuiIO& io = ImGui::GetIO();
 
 	{
-		const SIZE destSize = Win32Helper::GetSizeOfRect(ScalingWindow::Get().Renderer().DestRect());
+		const SIZE destSize = Win32Helper::GetSizeOfRect(_scalingWindow->Renderer().DestRect());
 		ImVec2 newDisplaySize((float)destSize.cx, (float)destSize.cy);
 		if (io.DisplaySize != newDisplaySize) {
 			io.DisplaySize = newDisplaySize;
@@ -209,17 +230,18 @@ void ImGuiImpl::NewFrame(
 	}
 
 	// 调整缩放窗口大小或鼠标被前台窗口捕获时避免鼠标跳跃
-	CursorManager& cursorManager = ScalingWindow::Get().CursorManager();
-	if (!ScalingWindow::Get().IsResizingOrMoving() && !cursorManager.IsCursorCapturedOnForeground()) {
+	CursorManager& cursorManager = _scalingWindow->CursorManager();
+	if (!_scalingWindow->IsResizingOrMoving() && !cursorManager.IsCursorCapturedOnForeground()) {
 		cursorManager.IsCursorOnOverlay(io.WantCaptureMouse);
 	}
 }
 
 void ImGuiImpl::Draw(POINT drawOffset) noexcept {
+	ContextScope scope(_context);
 	ImGui::Render();
 
-	const RECT& rendererRect = ScalingWindow::Get().RendererRect();
-	const RECT& destRect = ScalingWindow::Get().Renderer().DestRect();
+	const RECT& rendererRect = _scalingWindow->RendererRect();
+	const RECT& destRect = _scalingWindow->Renderer().DestRect();
 	const POINT viewportOffset = {
 		destRect.left - rendererRect.left + drawOffset.x,
 		destRect.top - rendererRect.top + drawOffset.y
@@ -257,7 +279,7 @@ void ImGuiImpl::Tooltip(
 	windowPos.x += 16.0f * dpiScale * ImGui::GetStyle().MouseCursorScale;
 	windowPos.y += 8.0f * dpiScale * ImGui::GetStyle().MouseCursorScale;
 
-	SIZE outputSize = Win32Helper::GetSizeOfRect(ScalingWindow::Get().Renderer().DestRect());
+	SIZE outputSize = Win32Helper::GetSizeOfRect(_scalingWindow->Renderer().DestRect());
 	windowPos.x = std::clamp(windowPos.x, 0.0f, outputSize.cx - windowSize.x);
 	windowPos.y = std::clamp(windowPos.y, 0.0f, outputSize.cy - windowSize.y);
 
@@ -295,15 +317,15 @@ void ImGuiImpl::_UpdateMousePos(float fittsLawAdjustment) noexcept {
 	io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
 
 	// 调整缩放窗口大小或鼠标被前台窗口捕获时不应和叠加层交互
-	const CursorManager& cursorManager = ScalingWindow::Get().CursorManager();
-	if (ScalingWindow::Get().IsResizingOrMoving() || cursorManager.IsCursorCapturedOnForeground()) {
+	const CursorManager& cursorManager = _scalingWindow->CursorManager();
+	if (_scalingWindow->IsResizingOrMoving() || cursorManager.IsCursorCapturedOnForeground()) {
 		return;
 	}
 
 	const POINT cursorPos = cursorManager.CursorPos();
 
 	// 转换为目标矩形局部坐标
-	const RECT& destRect = ScalingWindow::Get().Renderer().DestRect();
+	const RECT& destRect = _scalingWindow->Renderer().DestRect();
 	io.MousePos.x = float(cursorPos.x - destRect.left);
 	io.MousePos.y = float(cursorPos.y - destRect.top);
 
@@ -314,11 +336,12 @@ void ImGuiImpl::_UpdateMousePos(float fittsLawAdjustment) noexcept {
 }
 
 void ImGuiImpl::ClearStates() noexcept {
+	ContextScope scope(_context);
 	ImGuiIO& io = ImGui::GetIO();
 	io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
 	std::fill(std::begin(io.MouseDown), std::end(io.MouseDown), false);
 
-	CursorManager& cursorManager = ScalingWindow::Get().CursorManager();
+	CursorManager& cursorManager = _scalingWindow->CursorManager();
 	cursorManager.IsCursorCapturedOnOverlay(false);
 	cursorManager.IsCursorOnOverlay(false);
 
@@ -334,6 +357,7 @@ void ImGuiImpl::ClearStates() noexcept {
 }
 
 void ImGuiImpl::MessageHandler(UINT msg, WPARAM wParam, LPARAM /*lParam*/) noexcept {
+	ContextScope scope(_context);
 	ImGuiIO& io = ImGui::GetIO();
 	
 	if (!io.WantCaptureMouse) {
@@ -346,7 +370,7 @@ void ImGuiImpl::MessageHandler(UINT msg, WPARAM wParam, LPARAM /*lParam*/) noexc
 	case WM_RBUTTONDOWN:
 	{
 		if (!ImGui::IsAnyMouseDown()) {
-			ScalingWindow::Get().CursorManager().IsCursorCapturedOnOverlay(true);
+			_scalingWindow->CursorManager().IsCursorCapturedOnOverlay(true);
 		}
 		
 		io.MouseDown[msg == WM_LBUTTONDOWN ? 0 : 1] = true;
@@ -358,7 +382,7 @@ void ImGuiImpl::MessageHandler(UINT msg, WPARAM wParam, LPARAM /*lParam*/) noexc
 		io.MouseDown[msg == WM_LBUTTONUP ? 0 : 1] = false;
 
 		if (!ImGui::IsAnyMouseDown()) {
-			ScalingWindow::Get().CursorManager().IsCursorCapturedOnOverlay(false);
+			_scalingWindow->CursorManager().IsCursorCapturedOnOverlay(false);
 		}
 
 		break;
@@ -377,6 +401,7 @@ void ImGuiImpl::MessageHandler(UINT msg, WPARAM wParam, LPARAM /*lParam*/) noexc
 }
 
 std::optional<ImVec4> ImGuiImpl::GetWindowRect(const char* id) const noexcept {
+	ContextScope scope(_context);
 	const std::string suffix = StrHelper::Concat("##", id);
 	for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
 		if (std::string_view(window->Name).ends_with(suffix)) {
@@ -393,6 +418,7 @@ std::optional<ImVec4> ImGuiImpl::GetWindowRect(const char* id) const noexcept {
 }
 
 const char* ImGuiImpl::GetHoveredWindowId() const noexcept {
+	ContextScope scope(_context);
 	const ImVec2 mousePos = ImGui::GetIO().MousePos;
 	// 自顶向下遍历
 	for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows | std::views::reverse) {

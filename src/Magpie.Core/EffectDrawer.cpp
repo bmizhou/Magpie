@@ -23,6 +23,7 @@ EffectDrawer::~EffectDrawer() {
 }
 
 bool EffectDrawer::Initialize(
+	const ScalingWindow& scalingWindow,
 	const EffectDesc& desc,
 	const EffectOption& option,
 	DeviceResources& deviceResources,
@@ -39,7 +40,7 @@ bool EffectDrawer::Initialize(
 		inputSize = { (LONG)inputDesc.Width, (LONG)inputDesc.Height };
 	}
 
-	const SIZE outputSize = _CalcOutputSize(desc, option, inputSize);
+	const SIZE outputSize = _CalcOutputSize(scalingWindow, desc, option, inputSize);
 	if (outputSize.cx <= 0 || outputSize.cy <= 0) {
 		Logger::Get().Error("非法的输出尺寸");
 		return false;
@@ -186,6 +187,7 @@ void EffectDrawer::DrawForExport(const EffectDesc& desc, uint32_t passIdx) const
 }
 
 bool EffectDrawer::ResizeTextures(
+	const ScalingWindow& scalingWindow,
 	const EffectDesc& desc,
 	const EffectOption& option,
 	DeviceResources& deviceResources,
@@ -205,7 +207,7 @@ bool EffectDrawer::ResizeTextures(
 		inputSize = { (LONG)inputDesc.Width, (LONG)inputDesc.Height };
 	}
 
-	const SIZE outputSize = _CalcOutputSize(desc, option, inputSize);
+	const SIZE outputSize = _CalcOutputSize(scalingWindow, desc, option, inputSize);
 	if (outputSize.cx <= 0 || outputSize.cy <= 0) {
 		Logger::Get().Error("非法的输出尺寸");
 		return false;
@@ -298,10 +300,11 @@ bool EffectDrawer::ResizeTextures(
 }
 
 SIZE EffectDrawer::_CalcOutputSize(
+	const ScalingWindow& scalingWindow,
 	const EffectDesc& desc,
 	const EffectOption& option,
 	SIZE inputSize
-) const noexcept {
+) noexcept {
 	_exprParser.DefineConst("INPUT_WIDTH", inputSize.cx);
 	_exprParser.DefineConst("INPUT_HEIGHT", inputSize.cy);
 
@@ -309,7 +312,7 @@ SIZE EffectDrawer::_CalcOutputSize(
 	const std::pair<std::string, std::string>& outputSizeExpr = desc.GetOutputSizeExpr();
 
 	if (outputSizeExpr.first.empty()) {
-		const SIZE rendererSize = Win32Helper::GetSizeOfRect(ScalingWindow::Get().RendererRect());
+		const SIZE rendererSize = Win32Helper::GetSizeOfRect(scalingWindow.RendererRect());
 
 		switch (option.scalingType) {
 		case ScalingType::Normal:
@@ -330,7 +333,7 @@ SIZE EffectDrawer::_CalcOutputSize(
 			// 可能存在一个像素的误差。考虑长 100 高 50 的矩形窗口，长调整到 101 时高将四舍五入到
 			// 51，再将长调整到 102 高仍是 51，Fit 的计算方式会使这两次调整中有一次存在黑边，而且
 			// 也会影响后续计算是否追加 Bicubic。
-			const bool treatFitAsFill = ScalingWindow::Get().Options().IsWindowedMode() &&
+			const bool treatFitAsFill = scalingWindow.Options().IsWindowedMode() &&
 				IsApprox(option.scale.first, 1.0f) && IsApprox(option.scale.second, 1.0f);
 
 			if (!treatFitAsFill) {

@@ -31,7 +31,7 @@ bool DwmSharedSurfaceFrameSource::_Initialize() noexcept {
 		return false;
 	}
 
-	const SrcTracker& srcTracker = ScalingWindow::Get().SrcTracker();
+	const SrcTracker& srcTracker = _scalingWindow->SrcTracker();
 	
 	RECT frameRect;
 	double a, bx, by;
@@ -86,7 +86,7 @@ bool DwmSharedSurfaceFrameSource::_Initialize() noexcept {
 
 FrameSourceState DwmSharedSurfaceFrameSource::_Update() noexcept {
 	HANDLE sharedTextureHandle = NULL;
-	if (!DwmGetDxSharedSurface(ScalingWindow::Get().SrcTracker().Handle(),
+	if (!DwmGetDxSharedSurface(_scalingWindow->SrcTracker().Handle(),
 		&sharedTextureHandle, nullptr, nullptr, nullptr, nullptr)
 		|| !sharedTextureHandle
 	) {

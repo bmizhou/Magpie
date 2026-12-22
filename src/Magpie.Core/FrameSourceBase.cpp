@@ -20,7 +20,11 @@ FrameSourceBase::FrameSourceBase() noexcept :
 	_nextSkipCount(INITIAL_SKIP_COUNT), _framesLeft(INITIAL_CHECK_COUNT) {}
 
 FrameSourceBase::~FrameSourceBase() noexcept {
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+	if (!_scalingWindow) {
+		return;
+	}
+
+	const HWND hwndSrc = _scalingWindow->SrcTracker().Handle();
 
 	// 还原窗口圆角
 	if (_roundCornerDisabled) {
@@ -37,7 +41,8 @@ FrameSourceBase::~FrameSourceBase() noexcept {
 	}
 }
 
-bool FrameSourceBase::Initialize(DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore) noexcept {
+bool FrameSourceBase::Initialize(ScalingWindow& scalingWindow, DeviceResources& deviceResources, BackendDescriptorStore& descriptorStore) noexcept {
+	_scalingWindow = &scalingWindow;
 	_deviceResources = &deviceResources;
 	_descriptorStore = &descriptorStore;
 
@@ -59,7 +64,7 @@ bool FrameSourceBase::Initialize(DeviceResources& deviceResources, BackendDescri
 FrameSourceState FrameSourceBase::Update() noexcept {
 	const FrameSourceState state = _Update();
 
-	const ScalingOptions& options = ScalingWindow::Get().Options();
+	const ScalingOptions& options = _scalingWindow->Options();
 	const auto duplicateFrameDetectionMode = options.duplicateFrameDetectionMode;
 	if (state != FrameSourceState::NewFrame || options.Is3DGameMode() ||
 		duplicateFrameDetectionMode == DuplicateFrameDetectionMode::Never) {
@@ -160,7 +165,7 @@ void FrameSourceBase::_DisableRoundCornerInWin11() noexcept {
 		return;
 	}
 
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+	const HWND hwndSrc = _scalingWindow->SrcTracker().Handle();
 	INT attr = DWMWCP_DONOTROUND;
 	HRESULT hr = DwmSetWindowAttribute(
 		hwndSrc, DWMWA_WINDOW_CORNER_PREFERENCE, &attr, sizeof(attr));

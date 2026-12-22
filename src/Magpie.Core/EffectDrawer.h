@@ -14,6 +14,7 @@ struct EffectOption;
 class DeviceResources;
 class BackendDescriptorStore;
 class EffectsProfiler;
+class ScalingWindow;
 
 class EffectDrawer {
 public:
@@ -24,6 +25,7 @@ public:
 	~EffectDrawer();
 
 	bool Initialize(
+		const ScalingWindow& scalingWindow,
 		const EffectDesc& desc,
 		const EffectOption& option,
 		DeviceResources& deviceResources,
@@ -36,6 +38,7 @@ public:
 	void DrawForExport(const EffectDesc& desc, uint32_t passIdx) const noexcept;
 
 	bool ResizeTextures(
+		const ScalingWindow& scalingWindow,
 		const EffectDesc& desc,
 		const EffectOption& option,
 		DeviceResources& deviceResources,
@@ -52,10 +55,11 @@ public:
 
 private:
 	SIZE _CalcOutputSize(
+		const ScalingWindow& scalingWindow,
 		const EffectDesc& desc,
 		const EffectOption& option,
 		SIZE inputSize
-	) const noexcept;
+	) noexcept;
 
 	bool _UpdatePassResources(const EffectDesc& desc) noexcept;
 
@@ -91,7 +95,7 @@ private:
 
 	SmallVector<std::pair<uint32_t, uint32_t>> _dispatches;
 
-	static inline mu::Parser _exprParser;
+	mu::Parser _exprParser;
 };
 
 }

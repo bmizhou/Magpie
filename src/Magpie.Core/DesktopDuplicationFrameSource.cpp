@@ -44,8 +44,8 @@ bool DesktopDuplicationFrameSource::_Initialize() noexcept {
 		return false;
 	}
 
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
-	const RECT& srcRect = ScalingWindow::Get().SrcTracker().SrcRect();
+	const HWND hwndSrc = _scalingWindow->SrcTracker().Handle();
+	const RECT& srcRect = _scalingWindow->SrcTracker().SrcRect();
 
 	HMONITOR hMonitor = MonitorFromWindow(hwndSrc, MONITOR_DEFAULTTONULL);
 	assert(hMonitor);
@@ -99,7 +99,7 @@ bool DesktopDuplicationFrameSource::_Initialize() noexcept {
 	}
 	
 	// 使全屏窗口无法被捕获到
-	if (!SetWindowDisplayAffinity(ScalingWindow::Get().Handle(), WDA_EXCLUDEFROMCAPTURE)) {
+	if (!SetWindowDisplayAffinity(_scalingWindow->Handle(), WDA_EXCLUDEFROMCAPTURE)) {
 		Logger::Get().Win32Error("SetWindowDisplayAffinity 失败");
 		return false;
 	}

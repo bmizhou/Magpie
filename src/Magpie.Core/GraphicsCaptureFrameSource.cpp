@@ -134,13 +134,12 @@ void GraphicsCaptureFrameSource::OnCursorVisibilityChanged(bool isVisible, bool 
 	}
 }
 
-static bool CalcWindowCapturedFrameBounds(HWND hWnd, RECT& rect) noexcept {
+static bool CalcWindowCapturedFrameBounds(const SrcTracker& srcTracker, HWND hWnd, RECT& rect) noexcept {
 	// Graphics Capture 的捕获区域没有文档记录，这里的计算是我实验了多种窗口后得出的，
 	// 高度依赖实现细节，未来可能会失效。
 	// Win10 和 Win11 24H2 开始捕获区域为 extended frame bounds；Win11 24H2 前
 	// DwmGetWindowAttribute 对最大化的窗口返回值和 Win10 不同，可能是 OS 的 bug，
 	// 应进一步处理。
-	const auto& srcTracker = ScalingWindow::Get().SrcTracker();
 	rect = srcTracker.WindowFrameRect();
 	
 	if (!srcTracker.IsZoomed() ||
@@ -207,12 +206,12 @@ static bool IsKirikiriWindow(HWND hwndSrc) noexcept {
 }
 
 bool GraphicsCaptureFrameSource::_CaptureWindow(IGraphicsCaptureItemInterop* interop) noexcept {
-	const SrcTracker& srcTracker = ScalingWindow::Get().SrcTracker();
+	const SrcTracker& srcTracker = _scalingWindow->SrcTracker();
 	const HWND hwndSrc = srcTracker.Handle();
 	const RECT& srcRect = srcTracker.SrcRect();
 
 	RECT frameBounds;
-	if (!CalcWindowCapturedFrameBounds(hwndSrc, frameBounds)) {
+	if (!CalcWindowCapturedFrameBounds(srcTracker, hwndSrc, frameBounds)) {
 		Logger::Get().Error("CalcWindowCapturedFrameBounds 失败");
 		return false;
 	}
@@ -299,7 +298,7 @@ bool GraphicsCaptureFrameSource::_CaptureWindow(IGraphicsCaptureItemInterop* int
 bool GraphicsCaptureFrameSource::_TryCreateGraphicsCaptureItem(IGraphicsCaptureItemInterop* interop) noexcept {
 	try {
 		HRESULT hr = interop->CreateForWindow(
-			ScalingWindow::Get().SrcTracker().Handle(),
+			_scalingWindow->SrcTracker().Handle(),
 			winrt::guid_of<winrt::GraphicsCaptureItem>(),
 			winrt::put_abi(_captureItem)
 		);
@@ -381,7 +380,7 @@ void GraphicsCaptureFrameSource::_StopCapture() noexcept {
 GraphicsCaptureFrameSource::~GraphicsCaptureFrameSource() {
 	_StopCapture();
 
-	const HWND hwndSrc = ScalingWindow::Get().SrcTracker().Handle();
+	const HWND hwndSrc = _scalingWindow->SrcTracker().Handle();
 
 	// 还原源窗口样式
 	if (_isSrcStyleChanged) {

@@ -8,7 +8,7 @@
 namespace Magpie {
 
 bool AdaptivePresenter::_Initialize(HWND hwndAttach) noexcept {
-	if (ScalingWindow::Get().Options().IsDirectFlipDisabled()) {
+	if (_scalingWindow->Options().IsDirectFlipDisabled()) {
 		// 禁用 DirectFlip 时始终使用 DirectComposition 呈现
 		if (!_ResizeDCompVisual(hwndAttach)) {
 			Logger::Get().Error("_ResizeDCompVisual 失败");
@@ -21,7 +21,7 @@ bool AdaptivePresenter::_Initialize(HWND hwndAttach) noexcept {
 
 	const uint32_t bufferCount = _CalcBufferCount();
 
-	const SIZE rendererSize = Win32Helper::GetSizeOfRect(ScalingWindow::Get().RendererRect());
+	const SIZE rendererSize = Win32Helper::GetSizeOfRect(_scalingWindow->RendererRect());
 	DXGI_SWAP_CHAIN_DESC1 sd{
 		.Width = (UINT)rendererSize.cx,
 		.Height = (UINT)rendererSize.cy,
@@ -187,7 +187,7 @@ void AdaptivePresenter::EndFrame(bool waitForGpu) noexcept {
 bool AdaptivePresenter::OnResize() noexcept {
 	_isResized = true;
 
-	if (ScalingWindow::Get().IsResizingOrMoving() || !_dxgiSwapChain) {
+	if (_scalingWindow->IsResizingOrMoving() || !_dxgiSwapChain) {
 		// 切换到 DirectComposition 呈现，失败则回落到交换链
 		_isDCompPresenting = _ResizeDCompVisual();
 		if (_isDCompPresenting) {
@@ -235,7 +235,7 @@ bool AdaptivePresenter::_ResizeSwapChain() noexcept {
 	_backBuffer = nullptr;
 	_backBufferRtv = nullptr;
 
-	const RECT& swapChainRect = ScalingWindow::Get().RendererRect();
+	const RECT& swapChainRect = _scalingWindow->RendererRect();
 	const SIZE swapChainSize = Win32Helper::GetSizeOfRect(swapChainRect);
 	HRESULT hr = _dxgiSwapChain->ResizeBuffers(
 		0,
@@ -267,7 +267,7 @@ bool AdaptivePresenter::_ResizeSwapChain() noexcept {
 }
 
 bool AdaptivePresenter::_ResizeDCompVisual(HWND hwndAttach) noexcept {
-	const SIZE rendererSize = Win32Helper::GetSizeOfRect(ScalingWindow::Get().RendererRect());
+	const SIZE rendererSize = Win32Helper::GetSizeOfRect(_scalingWindow->RendererRect());
 
 	if (_dcompSurface) {
 		// 使用 IDCompositionVirtualSurface 而不是 IDCompositionSurface 的原因是

@@ -4,12 +4,13 @@
 namespace Magpie {
 
 class DeviceResources;
+class ScalingWindow;
 
 class PresenterBase {
 public:
 	virtual ~PresenterBase() noexcept {}
 
-	ScalingError Initialize(HWND hwndAttach, const DeviceResources& deviceResources) noexcept;
+	ScalingError Initialize(ScalingWindow& scalingWindow, HWND hwndAttach, const DeviceResources& deviceResources) noexcept;
 
 	virtual bool BeginFrame(
 		winrt::com_ptr<ID3D11Texture2D>& frameTex,
@@ -30,8 +31,9 @@ protected:
 
 	void _WaitForGpu() noexcept;
 
-	static uint32_t _CalcBufferCount() noexcept;
+	uint32_t _CalcBufferCount() const noexcept;
 
+	ScalingWindow* _scalingWindow = nullptr;
 	const DeviceResources* _deviceResources = nullptr;
 
 private:

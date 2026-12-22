@@ -65,7 +65,8 @@ hstring HomeViewModel::TimerLabelText() const noexcept {
 }
 
 bool HomeViewModel::IsNotRunning() const noexcept {
-	return !ScalingService::Get().IsScaling();
+	// 多窗口支持：即使已有窗口在缩放，仍允许通过计时器继续缩放其他窗口
+	return true;
 }
 
 hstring HomeViewModel::TimerButtonText(bool windowedMode) const noexcept {

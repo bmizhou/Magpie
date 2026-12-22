@@ -3,6 +3,8 @@
 #include "ScalingOptions.h"
 #include "ScalingRuntime.h"
 #include "Singleton.h"
+#include <memory>
+#include <unordered_map>
 #include <winrt/Magpie.h>
 
 namespace Magpie {
@@ -55,7 +57,9 @@ private:
 
 	void _CheckForegroundTimer_Tick(const winrt::DispatcherQueueTimer&, const winrt::IInspectable&);
 
-	void _ScalingRuntime_StateChanged(ScalingState value);
+	void _ScalingRuntime_StateChanged(HWND hwndSrc, ScalingRuntime* runtime, ScalingState value);
+
+	void _HandleScaleAction(HWND hWnd, bool windowedMode);
 
 	void _ScaleForegroundWindow(bool windowedMode);
 
@@ -63,7 +67,12 @@ private:
 
 	ScalingError _StartScaleImpl(HWND hWnd, const Profile& profile, bool windowedMode, bool force);
 
-	std::optional<ScalingRuntime> _scalingRuntime;
+	ScalingRuntime* _FindRuntime(HWND hWnd) const noexcept;
+
+	ScalingRuntime* _GetTargetRuntime() const noexcept;
+
+	std::unordered_map<HWND, std::unique_ptr<ScalingRuntime>> _scalingRuntimes;
+	bool _initialized = false;
 
 	winrt::DispatcherQueueTimer _countDownTimer{ nullptr };
 	winrt::DispatcherQueueTimer _checkForegroundTimer{ nullptr };
@@ -75,7 +84,6 @@ private:
 	uint32_t _curCountdownSeconds = 0;
 	bool _isCurCountdownWindowedMode = false;
 
-	HWND _hwndCurSrc = NULL;
 	// 1. 避免重复检查同一个窗口
 	// 2. 用户使用热键退出全屏后暂时阻止该窗口自动放大
 	HWND _hwndChecked = NULL;
