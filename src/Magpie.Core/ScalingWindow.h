@@ -161,7 +161,7 @@ private:
 
 	void _UpdateFrameMargins() const noexcept;
 
-	winrt::fire_and_forget _UpdateFocusStateAsync() const noexcept;
+	winrt::fire_and_forget _UpdateFocusStateAsync() noexcept;
 
 	bool _CalcTopmostState() const noexcept;
 
@@ -173,7 +173,7 @@ private:
 
 	void _UpdateWindowRectFromWindowPos(const WINDOWPOS& windowPos) noexcept;
 
-	void _DelayedStop(bool onSrcHung = false, bool onSrcRepositioning = false) const noexcept;
+	void _DelayedStop(bool onSrcHung = false, bool onSrcRepositioning = false) noexcept;
 
 	std::shared_ptr<RunToken> _runToken;
 	winrt::DispatcherQueue _dispatcher{ nullptr };

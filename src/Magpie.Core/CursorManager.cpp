@@ -768,7 +768,7 @@ void CursorManager::_UpdateCursorState() noexcept {
 
 		if (_shouldDrawCursor) {
 			// 缩放窗口未被遮挡
-			POINT newCursorPos = ScalingToSrc(cursorPos);
+			POINT newCursorPos = ScalingToSrc(_scalingWindow, cursorPos);
 
 			if (Win32Helper::PtInRect(srcRect, newCursorPos)) {
 				bool startCapture = !_isOnOverlay;
@@ -951,7 +951,7 @@ void CursorManager::_ClipCursorForMonitors(POINT cursorPos) noexcept {
 						clips.left = srcRect.left;
 					} else {
 						// 将缩放后光标位置限制在屏幕内
-						clips.left = ScalingToSrc({ minLeft,scaledPos.y }, RoundMethod::Ceil).x;
+						clips.left = ScalingToSrc(_scalingWindow, { minLeft,scaledPos.y }, RoundMethod::Ceil).x;
 					}
 				}
 			} else if (isSrcFocused && destRect.left != rendererRect.left) {
@@ -975,7 +975,7 @@ void CursorManager::_ClipCursorForMonitors(POINT cursorPos) noexcept {
 					if ((minTop < destRect.top && isSrcFocused) || minTop == destRect.top) {
 						clips.top = srcRect.top;
 					} else {
-						clips.top = ScalingToSrc({ scaledPos.x,minTop }, RoundMethod::Ceil).y;
+						clips.top = ScalingToSrc(_scalingWindow, { scaledPos.x,minTop }, RoundMethod::Ceil).y;
 					}
 				}
 			} else if (isSrcFocused && destRect.top != rendererRect.top) {
@@ -1004,7 +1004,7 @@ void CursorManager::_ClipCursorForMonitors(POINT cursorPos) noexcept {
 					if ((maxRight > destRect.right && isSrcFocused) || maxRight == destRect.right) {
 						clips.right = srcRect.right;
 					} else {
-						clips.right = ScalingToSrc({ maxRight,scaledPos.y }, RoundMethod::Floor).x;
+						clips.right = ScalingToSrc(_scalingWindow, { maxRight,scaledPos.y }, RoundMethod::Floor).x;
 					}
 				}
 			} else if (isSrcFocused && destRect.right != rendererRect.right) {
@@ -1027,7 +1027,7 @@ void CursorManager::_ClipCursorForMonitors(POINT cursorPos) noexcept {
 					if ((maxBottom > destRect.bottom && isSrcFocused) || maxBottom == destRect.bottom) {
 						clips.bottom = srcRect.bottom;
 					} else {
-						clips.bottom = ScalingToSrc({ scaledPos.x,maxBottom }, RoundMethod::Floor).y;
+						clips.bottom = ScalingToSrc(_scalingWindow, { scaledPos.x,maxBottom }, RoundMethod::Floor).y;
 					}
 				}
 			} else if (isSrcFocused && destRect.bottom != rendererRect.bottom) {
