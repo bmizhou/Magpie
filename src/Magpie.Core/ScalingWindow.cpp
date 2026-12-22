@@ -1915,6 +1915,7 @@ winrt::fire_and_forget ScalingWindow::_UpdateFocusStateAsync() noexcept {
 			} else {
 				const std::shared_ptr<RunToken> token = _runToken;
 				const uint32_t runId = RunId();
+				const winrt::DispatcherQueue dispatcher = _dispatcher;
 				bool isInBackground = false;
 
 				HWND hwndFore = GetForegroundWindow();
@@ -1943,7 +1944,7 @@ winrt::fire_and_forget ScalingWindow::_UpdateFocusStateAsync() noexcept {
 				}
 
 				if (isInBackground) {
-					co_await _dispatcher;
+					co_await dispatcher;
 
 					// 等待时源窗口重新回到前台了应放弃后续操作
 					if (!token->alive.load(std::memory_order_acquire) ||

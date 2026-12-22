@@ -53,8 +53,11 @@ void ScalingService::Uninitialize() noexcept {
 	_shortcutActivatedRevoker.Revoke();
 
 	auto runtimes = std::move(_scalingRuntimes);
+	auto idleRuntimes = std::move(_idleRuntimes);
 	_scalingRuntimes.clear();
+	_idleRuntimes.clear();
 	runtimes.clear();
+	idleRuntimes.clear();
 }
 
 void ScalingService::StartTimer(bool windowedMode) {
@@ -91,35 +94,64 @@ double ScalingService::SecondsLeft() const noexcept {
 
 bool ScalingService::IsScaling() const noexcept {
 	// 等待状态视为未缩放
-	for (const auto& [hwnd, runtime] : _scalingRuntimes) {
-		if (runtime && runtime->State() == ScalingState::Scaling) {
+	for (const auto& [hwnd, slot] : _scalingRuntimes) {
+		if (slot && slot->runtime && slot->runtime->State() == ScalingState::Scaling) {
 			return true;
 		}
 	}
 	return false;
 }
 
-ScalingRuntime* ScalingService::_FindRuntime(HWND hWnd) const noexcept {
+std::shared_ptr<ScalingService::RuntimeSlot> ScalingService::_FindSlot(HWND hWnd) const noexcept {
 	auto it = _scalingRuntimes.find(hWnd);
-	return it != _scalingRuntimes.end() ? it->second.get() : nullptr;
+	return it != _scalingRuntimes.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<ScalingService::RuntimeSlot> ScalingService::_AcquireSlot(HWND hWnd) {
+	if (auto existing = _FindSlot(hWnd)) {
+		existing->generation.fetch_add(1, std::memory_order_acq_rel);
+		existing->hwndSrc = hWnd;
+		return existing;
+	}
+
+	std::shared_ptr<RuntimeSlot> slot;
+	if (!_idleRuntimes.empty()) {
+		slot = std::move(_idleRuntimes.back());
+		_idleRuntimes.pop_back();
+	} else {
+		slot = std::make_shared<RuntimeSlot>();
+		slot->runtime = std::make_unique<ScalingRuntime>();
+		slot->runtime->StateChanged([this, slotWeak(std::weak_ptr<RuntimeSlot>(slot))](ScalingState value) {
+			if (auto s = slotWeak.lock()) {
+				const HWND hwnd = s->runtime->SrcWindow();
+				const uint64_t gen = s->generation.load(std::memory_order_acquire);
+				_ScalingRuntime_StateChanged(std::move(s), hwnd, gen, value);
+			}
+		});
+	}
+
+	slot->generation.fetch_add(1, std::memory_order_acq_rel);
+	slot->hwndSrc = hWnd;
+	_scalingRuntimes.emplace(hWnd, slot);
+	return slot;
 }
 
 ScalingRuntime* ScalingService::_GetTargetRuntime() const noexcept {
 	const HWND hwndFore = GetForegroundWindow();
 	if (hwndFore) {
-		if (ScalingRuntime* runtime = _FindRuntime(hwndFore)) {
-			return runtime;
+		if (auto slot = _FindSlot(hwndFore)) {
+			return slot->runtime.get();
 		}
 	}
 
 	// 前台窗口未在缩放时，如果仅有一个正在缩放的窗口则作用于它
 	ScalingRuntime* singleScaling = nullptr;
-	for (const auto& [hwnd, runtime] : _scalingRuntimes) {
-		if (runtime && runtime->State() == ScalingState::Scaling) {
+	for (const auto& [hwnd, slot] : _scalingRuntimes) {
+		if (slot && slot->runtime && slot->runtime->State() == ScalingState::Scaling) {
 			if (singleScaling) {
 				return nullptr;
 			}
-			singleScaling = runtime.get();
+			singleScaling = slot->runtime.get();
 		}
 	}
 	return singleScaling;
@@ -282,14 +314,14 @@ void ScalingService::_CheckForegroundTimer_Tick(const winrt::DispatcherQueueTime
 		return;
 	}
 
-	if (!_FindRuntime(hwndFore)) {
+	if (!_FindSlot(hwndFore)) {
 		// 检查自动缩放
 		const Profile* profile = ProfileService::Get().GetProfileForWindow(hwndFore, true);
 		if (profile) {
 			// 正在缩放窗口时禁止自动缩放它的弹窗
 			bool isPopupOfScalingWindow = false;
-			for (const auto& [hwndSrc, runtime] : _scalingRuntimes) {
-				if (runtime && runtime->State() != ScalingState::Idle && IsPopupWindow(hwndFore, hwndSrc)) {
+			for (const auto& [hwndSrc, slot] : _scalingRuntimes) {
+				if (slot && slot->runtime && slot->runtime->State() != ScalingState::Idle && IsPopupWindow(hwndFore, hwndSrc)) {
 					isPopupOfScalingWindow = true;
 					break;
 				}
@@ -311,14 +343,19 @@ void ScalingService::_CheckForegroundTimer_Tick(const winrt::DispatcherQueueTime
 	_hwndChecked = hwndFore;
 }
 
-void ScalingService::_ScalingRuntime_StateChanged(HWND hwndSrc, ScalingRuntime* runtime, ScalingState value) {
-	App::Get().Dispatcher().TryEnqueue([this, hwndSrc, runtime, value]() {
+void ScalingService::_ScalingRuntime_StateChanged(std::shared_ptr<RuntimeSlot> slot, HWND hwndSrc, uint64_t generation, ScalingState value) {
+	App::Get().Dispatcher().TryEnqueue([this, slot(std::move(slot)), hwndSrc, generation, value]() {
 		if (!_initialized) {
 			return;
 		}
 
+		// 忽略已被复用的旧代际事件
+		if (slot->generation.load(std::memory_order_acquire) != generation) {
+			return;
+		}
+
 		auto it = _scalingRuntimes.find(hwndSrc);
-		if (it == _scalingRuntimes.end() || it->second.get() != runtime) {
+		if (it == _scalingRuntimes.end() || it->second != slot) {
 			return;
 		}
 
@@ -332,10 +369,10 @@ void ScalingService::_ScalingRuntime_StateChanged(HWND hwndSrc, ScalingRuntime* 
 				_hwndChecked = hwndSrc;
 			}
 
-			// 取出后从容器中移除，再销毁（等待缩放线程退出），避免容器在销毁期间处于不一致状态
-			std::unique_ptr<ScalingRuntime> finished = std::move(it->second);
+			// 归还到空闲池，不在缩放运行期间销毁线程，彻底避免嵌套消息循环重入
+			slot->hwndSrc = NULL;
+			_idleRuntimes.push_back(std::move(it->second));
 			_scalingRuntimes.erase(it);
-			finished.reset();
 		}
 
 		IsScalingChanged.Invoke(IsScaling());
@@ -343,13 +380,13 @@ void ScalingService::_ScalingRuntime_StateChanged(HWND hwndSrc, ScalingRuntime* 
 }
 
 void ScalingService::_HandleScaleAction(HWND hWnd, bool windowedMode) {
-	if (ScalingRuntime* runtime = _FindRuntime(hWnd)) {
-		const ScalingState state = runtime->State();
+	if (auto slot = _FindSlot(hWnd)) {
+		const ScalingState state = slot->runtime->State();
 		if (state == ScalingState::Scaling) {
-			runtime->ToggleScaling(windowedMode);
+			slot->runtime->ToggleScaling(windowedMode);
 			return;
 		} else if (state == ScalingState::Waiting) {
-			runtime->Stop();
+			slot->runtime->Stop();
 			return;
 		}
 	}
@@ -378,8 +415,8 @@ void ScalingService::_StartScale(HWND hWnd, const Profile& profile, bool windowe
 
 ScalingError ScalingService::_StartScaleImpl(HWND hWnd, const Profile& profile, bool windowedMode, bool force) {
 	// 多窗口支持：仅当同一个源窗口已在缩放且 force 为假时忽略
-	if (ScalingRuntime* existing = _FindRuntime(hWnd)) {
-		if (!force && existing->State() == ScalingState::Scaling) {
+	if (auto existing = _FindSlot(hWnd)) {
+		if (!force && existing->runtime->State() == ScalingState::Scaling) {
 			return ScalingError::NoError;
 		}
 	}
@@ -558,21 +595,13 @@ ScalingError ScalingService::_StartScaleImpl(HWND hWnd, const Profile& profile, 
 		);
 	};
 
-	ScalingRuntime* runtime = _FindRuntime(hWnd);
-	bool isNewRuntime = false;
-	if (!runtime) {
-		auto newRuntime = std::make_unique<ScalingRuntime>();
-		runtime = newRuntime.get();
-		newRuntime->StateChanged([this, hWnd, runtime](ScalingState value) {
-			_ScalingRuntime_StateChanged(hWnd, runtime, value);
-		});
-		_scalingRuntimes.emplace(hWnd, std::move(newRuntime));
-		isNewRuntime = true;
-	}
+	std::shared_ptr<RuntimeSlot> slot = _AcquireSlot(hWnd);
 
-	if (!runtime->Start(hWnd, std::move(options), force)) {
-		if (isNewRuntime) {
-			_scalingRuntimes.erase(hWnd);
+	if (!slot->runtime->Start(hWnd, std::move(options), force)) {
+		if (auto it = _scalingRuntimes.find(hWnd); it != _scalingRuntimes.end() && it->second == slot) {
+			slot->hwndSrc = NULL;
+			_idleRuntimes.push_back(std::move(it->second));
+			_scalingRuntimes.erase(it);
 		}
 		return ScalingError::ScalingFailedGeneral;
 	}

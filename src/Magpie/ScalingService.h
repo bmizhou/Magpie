@@ -3,8 +3,10 @@
 #include "ScalingOptions.h"
 #include "ScalingRuntime.h"
 #include "Singleton.h"
+#include <atomic>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 #include <winrt/Magpie.h>
 
 namespace Magpie {
@@ -57,7 +59,13 @@ private:
 
 	void _CheckForegroundTimer_Tick(const winrt::DispatcherQueueTimer&, const winrt::IInspectable&);
 
-	void _ScalingRuntime_StateChanged(HWND hwndSrc, ScalingRuntime* runtime, ScalingState value);
+	struct RuntimeSlot {
+		std::unique_ptr<ScalingRuntime> runtime;
+		std::atomic<uint64_t> generation{ 0 };
+		HWND hwndSrc = NULL;
+	};
+
+	void _ScalingRuntime_StateChanged(std::shared_ptr<RuntimeSlot> slot, HWND hwndSrc, uint64_t generation, ScalingState value);
 
 	void _HandleScaleAction(HWND hWnd, bool windowedMode);
 
@@ -67,11 +75,15 @@ private:
 
 	ScalingError _StartScaleImpl(HWND hWnd, const Profile& profile, bool windowedMode, bool force);
 
-	ScalingRuntime* _FindRuntime(HWND hWnd) const noexcept;
+	std::shared_ptr<RuntimeSlot> _FindSlot(HWND hWnd) const noexcept;
+
+	std::shared_ptr<RuntimeSlot> _AcquireSlot(HWND hWnd);
 
 	ScalingRuntime* _GetTargetRuntime() const noexcept;
 
-	std::unordered_map<HWND, std::unique_ptr<ScalingRuntime>> _scalingRuntimes;
+	std::unordered_map<HWND, std::shared_ptr<RuntimeSlot>> _scalingRuntimes;
+	// 复用空闲的 ScalingRuntime 线程，避免每次切换快捷键都销毁/重建线程并触发嵌套消息循环重入
+	std::vector<std::shared_ptr<RuntimeSlot>> _idleRuntimes;
 	bool _initialized = false;
 
 	winrt::DispatcherQueueTimer _countDownTimer{ nullptr };
